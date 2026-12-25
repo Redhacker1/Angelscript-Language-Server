@@ -1,0 +1,21 @@
+{
+    "coppercubeAngelScript.apiDirectories": [
+        "NativeAPI"
+    ],
+    "coppercubeAngelScript.modules": [
+        {
+            "name": "ASRuntimeHelpers",
+            "path": "Engine"
+        },
+        {
+            "name": "game",
+            "paths": [
+                "shared",
+                "game"
+            ],
+            "dependsOn": [
+                "ASRuntimeHelpers"
+            ]
+        }
+    ]
+}

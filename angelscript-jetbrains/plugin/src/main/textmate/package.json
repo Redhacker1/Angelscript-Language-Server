@@ -1,0 +1,19 @@
+{
+  "name": "coppercube-angelscript-textmate",
+  "version": "0.1.0-dev",
+  "contributes": {
+    "languages": [
+      {
+        "id": "angelscript",
+        "extensions": [".as", ".asc", ".asapi", ".predefined"]
+      }
+    ],
+    "grammars": [
+      {
+        "language": "angelscript",
+        "scopeName": "source.angelscript",
+        "path": "./syntaxes/angelscript.tmLanguage.json"
+      }
+    ]
+  }
+}

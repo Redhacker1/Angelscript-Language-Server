@@ -1,0 +1,7 @@
+{
+  "coppercubeAngelScript.apiDirectories": ["api"],
+  "coppercubeAngelScript.modules": [
+    { "name": "base", "path": "base" },
+    { "name": "app", "paths": ["shared", "app"], "dependsOn": ["base"] }
+  ]
+}

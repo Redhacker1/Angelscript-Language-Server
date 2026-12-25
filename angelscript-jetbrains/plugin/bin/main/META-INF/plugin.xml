@@ -1,0 +1,24 @@
+<idea-plugin>
+    <id>com.coppercube.angelscript.jetbrains</id>
+    <name>CopperCube AngelScript</name>
+    <vendor>CopperCube Custom</vendor>
+    <version>0.1.0-dev</version>
+    <description><![CDATA[
+        AngelScript language support for JetBrains IDEs. Uses the bundled native compiler worker through the
+        IntelliJ Platform LSP API for diagnostics, completion, hover, go-to-definition, and symbols, with TextMate highlighting.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.lang</depends>
+    <depends>com.intellij.modules.lsp</depends>
+    <depends>com.intellij.modules.ultimate</depends>
+    <depends>org.jetbrains.plugins.textmate</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <textmate.bundleProvider implementation="com.coppercube.angelscript.jetbrains.textmate.AngelScriptTextMateBundleProvider"/>
+    </extensions>
+
+    <extensions defaultExtensionNs="com.intellij.platform.lsp">
+        <integrationProvider implementation="com.coppercube.angelscript.jetbrains.lsp.AngelScriptLspIntegrationProvider"/>
+    </extensions>
+</idea-plugin>

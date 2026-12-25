@@ -1,0 +1,9 @@
+namespace Native {
+    class Counter {
+        int getValue() const;
+    }
+
+    funcdef void Callback(int value);
+    int getAmount(int base);
+    enum Mode { Idle, Active }
+}

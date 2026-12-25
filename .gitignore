@@ -30,3 +30,6 @@
 *.exe
 *.out
 *.app
+/angelscript-jetbrains/plugin/.intellijPlatform
+/angelscript-jetbrains/plugin/.gradle
+/.idea

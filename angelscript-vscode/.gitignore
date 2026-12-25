@@ -1,0 +1,8 @@
+node_modules/
+server.js
+server/
+*.vsix
+!package.json
+!language-configuration.json
+!syntaxes/*.json
+!.vscode/*.json

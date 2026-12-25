@@ -1,0 +1,222 @@
+{
+  "name": "coppercube-angelscript",
+  "displayName": "CopperCube AngelScript",
+  "description": "AngelScript syntax highlighting, diagnostics, completion, hover, and navigation for CopperCube projects.",
+  "version": "0.5.1",
+  "publisher": "coppercube-custom",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:angelscript"
+  ],
+  "scripts": {
+    "vscode:prepublish": "node scripts/copy-worker.js",
+    "test": "node --test"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "angelscript",
+        "aliases": [
+          "AngelScript",
+          "angelscript"
+        ],
+        "extensions": [
+          ".as",
+          ".asc"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "angelscript",
+        "scopeName": "source.angelscript",
+        "path": "./syntaxes/angelscript.tmLanguage.json"
+      }
+    ],
+    "semanticTokenModifiers": [
+      {
+        "id": "nativeApi",
+        "description": "Symbol registered by the host application's native API."
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "angelscript",
+        "scopes": {
+          "namespace": ["entity.name.namespace"],
+          "type": ["entity.name.type"],
+          "class": ["entity.name.type.class"],
+          "interface": ["entity.name.type.interface"],
+          "struct": ["entity.name.type.struct"],
+          "enum": ["entity.name.type.enum"],
+          "enumMember": ["variable.other.enummember"],
+          "function": ["entity.name.function"],
+          "method": ["entity.name.function.member"],
+          "variable": ["variable.other.readwrite"],
+          "property": ["variable.other.property"],
+          "parameter": ["variable.parameter"],
+          "type.nativeApi": ["support.type.nativeApi.angelscript"],
+          "class.nativeApi": ["support.class.nativeApi.angelscript"],
+          "interface.nativeApi": ["support.type.interface.nativeApi.angelscript"],
+          "struct.nativeApi": ["support.type.struct.nativeApi.angelscript"],
+          "enum.nativeApi": ["support.type.enum.nativeApi.angelscript"],
+          "enumMember.nativeApi": ["support.constant.nativeApi.angelscript"],
+          "function.nativeApi": ["support.function.nativeApi.angelscript"],
+          "method.nativeApi": ["support.function.member.nativeApi.angelscript"],
+          "variable.nativeApi": ["support.variable.nativeApi.angelscript"],
+          "property.nativeApi": ["support.variable.property.nativeApi.angelscript"]
+        }
+      }
+    ],
+    "configurationDefaults": {
+      "[angelscript]": {
+        "editor.semanticHighlighting.enabled": true,
+        "editor.quickSuggestions": {
+          "other": true,
+          "comments": false,
+          "strings": false
+        },
+        "editor.suggestOnTriggerCharacters": true,
+        "editor.parameterHints.enabled": true
+      }
+    },
+    "configuration": {
+      "title": "CopperCube AngelScript",
+      "properties": {
+        "coppercubeAngelScript.apiDirectories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "order": 1,
+          "markdownDescription": "Native API declaration files or folders, relative to the workspace when possible. Use [Manage Native API Directories](command:coppercubeAngelScript.configureApiDirectories) to add or remove paths with file and folder pickers.",
+          "description": "Workspace-relative files or folders containing exported native API declarations (.predefined, .asapi, .as, or .asc)."
+        },
+        "coppercubeAngelScript.modules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Unique AngelScript module name."
+              },
+              "path": {
+                "type": "string",
+                "description": "Workspace-relative script folder for this module."
+              },
+              "paths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Multiple source folders combined into this module."
+              },
+              "dependsOn": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Module names that must be compiled first."
+              }
+            },
+            "anyOf": [
+              {
+                "required": [
+                  "path"
+                ]
+              },
+              {
+                "required": [
+                  "paths"
+                ]
+              }
+            ]
+          },
+          "default": [],
+          "order": 2,
+          "markdownDescription": "Ordered AngelScript module graph. Each module compiles its selected folders together. Use [Manage AngelScript Modules](command:coppercubeAngelScript.configureModules) to add, edit, remove, or reset modules without editing JSON.",
+          "description": "Optional ordered module graph; each module combines its listed folders. Empty uses a workspace manifest or analyzes supported AngelScript files below the workspace as one module."
+        },
+        "coppercubeAngelScript.analyzeOnChange": {
+          "type": "boolean",
+          "default": true,
+          "order": 3,
+          "markdownDescription": "Re-analyze after every edit. Disable for large workspaces and analyze on save instead.",
+          "description": "Re-analyze after every edit. Disable for large workspaces and analyze on save instead."
+        },
+        "coppercubeAngelScript.enableDiagnostics": {
+          "type": "boolean",
+          "default": true,
+          "order": 4,
+          "markdownDescription": "Publish AngelScript compiler diagnostics. Symbols and completion remain available when disabled.",
+          "description": "Publish AngelScript compiler diagnostics. Symbols and completion remain available when disabled."
+        },
+        "coppercubeAngelScript.maxCompletionItems": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000,
+          "default": 500,
+          "order": 5,
+          "markdownDescription": "Maximum completion items returned by the language server (1–2000).",
+          "description": "Maximum completion items returned by the language server."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "coppercubeAngelScript.configureWorkspace",
+        "title": "AngelScript: Configure Workspace"
+      },
+      {
+        "command": "coppercubeAngelScript.configureApiDirectories",
+        "title": "AngelScript: Manage Native API Directories"
+      },
+      {
+        "command": "coppercubeAngelScript.configureModules",
+        "title": "AngelScript: Manage Script Modules"
+      },
+      {
+        "command": "coppercubeAngelScript.openSettings",
+        "title": "AngelScript: Open Settings"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "coppercubeAngelScript.configureWorkspace"
+        },
+        {
+          "command": "coppercubeAngelScript.configureApiDirectories"
+        },
+        {
+          "command": "coppercubeAngelScript.configureModules"
+        },
+        {
+          "command": "coppercubeAngelScript.openSettings"
+        }
+      ]
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "os": [
+    "win32"
+  ],
+  "devDependencies": {
+    "@vscode/vsce": "^4.1.1"
+  }
+}

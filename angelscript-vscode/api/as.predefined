@@ -1,0 +1,2488 @@
+enum AttributeType {
+	Int,
+	Float,
+	String,
+	Bool,
+	Enum,
+	Color,
+	ColorF,
+	Vector3D,
+	Position2D,
+	Vector2D,
+	Rect,
+	Matrix,
+	Quaternion,
+	BBox,
+	Plane,
+	Line2D,
+	Line3D,
+	WideStringArray,
+	FloatArray,
+	IntArray,
+	Binary,
+	Texture,
+	UserPointer,
+	RefcountedPointer,
+	Unknown
+}
+enum AnimType {
+	Rotate,
+	FlyStraight,
+	FlyCircle,
+	Kinematic,
+	FPSCamera,
+	MayaCamera,
+	FollowPath,
+	OnClick,
+	OnCollision,
+	AnimateTexture,
+	OnMouseMove,
+	Timer,
+	OnKeyPressed,
+	AI,
+	ThirdPersonCam,
+	KeyboardControlled,
+	OnFirstFrame,
+	JSExtension,
+	RigidBody,
+	ESNAT_FLY_CIRCLE,
+	ESNAT_FLY_STRAIGHT,
+	ESNAT_FOLLOW_SPLINE,
+	ESNAT_ROTATION,
+	ESNAT_TEXTURE,
+	ESNAT_DELETION,
+	ESNAT_COLLISION_RESPONSE,
+	ESNAT_CAMERA_FPS,
+	ESNAT_CAMERA_MAYA,
+	ESNAT_ASANIM,
+	ESNAT_COUNT
+}
+enum LightType {
+	Point,
+	Spot,
+	Directional
+}
+enum NodeType {
+	Cube,
+	Sphere,
+	Text,
+	WaterSurface,
+	Terrain,
+	Skybox,
+	ShadowVolume,
+	Octree,
+	Mesh,
+	Light,
+	Empty,
+	DummyTransform,
+	Camera,
+	Billboard,
+	AnimMesh,
+	ParticleSystem,
+	Quake3Node,
+	MayaCamera,
+	FPSCamera,
+	Angelscript,
+	Hotspot,
+	FlaceMesh,
+	FlaceSky,
+	FlaceCamera,
+	FlaceLight,
+	FlaceBillboard,
+	SpatialSound,
+	Path,
+	FlaceDummyTransform,
+	FlaceMeshAnimated,
+	Overlay,
+	MobileInput,
+	FlaceTerrain,
+	Water,
+	VerticalBillboard,
+	PathNode,
+	DirectionalLight
+}
+enum KeyCode {
+	Zero,
+	LeftButton,
+	RightButton,
+	Cancel,
+	MiddleButton,
+	BackSpace,
+	Tab,
+	Clear,
+	Enter,
+	Shift,
+	Control,
+	Alt,
+	Pause,
+	CapsLock,
+	IME_Kana,
+	IME_Hangul,
+	IME_Junja,
+	IME_Final,
+	IME_Hanja,
+	IME_Kanji,
+	Escape,
+	IME_Convert,
+	IME_NonConvert,
+	IME_Accept,
+	IME_ModeChange,
+	Space,
+	PageUp,
+	PageDown,
+	End,
+	Home,
+	Left,
+	Up,
+	Right,
+	Down,
+	Select,
+	Print,
+	Execute,
+	PrintScreen,
+	Insert,
+	Delete,
+	Help,
+	Key0,
+	Key1,
+	Key2,
+	Key3,
+	Key4,
+	Key5,
+	Key6,
+	Key7,
+	Key8,
+	Key9,
+	KeyA,
+	KeyB,
+	KeyC,
+	KeyD,
+	KeyE,
+	KeyF,
+	KeyG,
+	KeyH,
+	KeyI,
+	KeyJ,
+	KeyK,
+	KeyL,
+	KeyM,
+	KeyN,
+	KeyO,
+	KeyP,
+	KeyQ,
+	KeyR,
+	KeyS,
+	KeyT,
+	KeyU,
+	KeyV,
+	KeyW,
+	KeyX,
+	KeyY,
+	KeyZ,
+	LeftSuper,
+	RightSuper,
+	Apps,
+	Sleep,
+	Num0,
+	Num1,
+	Num2,
+	Num3,
+	Num4,
+	Num5,
+	Num6,
+	Num7,
+	Num8,
+	Num9,
+	Multiply,
+	Add,
+	Seperator,
+	Sub,
+	Decimal,
+	Div,
+	F1,
+	F2,
+	F3,
+	F4,
+	F5,
+	F6,
+	F7,
+	F8,
+	F9,
+	F10,
+	F11,
+	F12,
+	Numlock,
+	ScrollLock,
+	LeftShift,
+	RightShift,
+	LeftCtrl,
+	RightCtrl,
+	LeftMenu,
+	Plus,
+	Comma,
+	Minus,
+	Period
+}
+enum ELOG_LEVEL {
+	ELL_INFORMATION,
+	ELL_WARNING,
+	ELL_ERROR,
+	ELL_NONE
+}
+enum eConstructor {
+	Nothing,
+	Copy,
+	Identity,
+	Transposed,
+	Inverse,
+	InverseTransposed
+}
+enum ICCActionType {
+	Unknown,
+	MakeSceneNodeInvisible,
+	ChangeSceneNodePosition,
+	ChangeSceneNodeRotation,
+	ChangeSceneNodeScale,
+	ChangeSceneNodeTexture,
+	PlaySound,
+	StopSound,
+	ExecuteJavaScript,
+	OpenWebpage,
+	ChangeSceneNodeAnimation,
+	SwitchToScene,
+	SetActiveCamera,
+	SetCameraTarget,
+	Shoot,
+	QuitApplication,
+	SetOverlayText,
+	SetOrChangeVariable,
+	If,
+	RestartBehaviors,
+	LoadOrStoreVariable,
+	ReloadScene,
+	DoSomethingInTheFuture,
+	CloneNode,
+	DeleteNode,
+	ExtensionScript,
+	PlayMovie,
+	StopSpecificSound,
+	AngelScriptAction
+}
+enum VFPLANES {
+	VF_FAR_PLANE,
+	VF_NEAR_PLANE,
+	VF_LEFT_PLANE,
+	VF_RIGHT_PLANE,
+	VF_BOTTOM_PLANE,
+	VF_TOP_PLANE,
+	VF_PLANE_COUNT
+}
+enum E_VIEW_FRUSTUM_PLANES {
+	EVFP_FAR_PLANE,
+	EVFP_NEAR_PLANE,
+	EVFP_LEFT_PLANE,
+	EVFP_RIGHT_PLANE,
+	EVFP_BOTTOM_PLANE,
+	EVFP_TOP_PLANE,
+	EVFP_PLANE_COUNT
+}
+enum MemberType {
+	NotApplicable,
+	Bool,
+	Int,
+	Uint,
+	Float
+}
+enum MemberKind {
+	Scalar,
+	Vector2,
+	Vector3,
+	Vector4,
+	Matrix,
+	Array,
+	Struct
+}
+namespace Engine::Audio {
+enum SoundType {
+	Sound2D,
+	Sound3D
+}
+}
+namespace Engine::Audio {
+enum AttenuationModel {
+	None,
+	Inverse,
+	Linear,
+	Exponential
+}
+}
+namespace IrrAPI::Rendering {
+enum EColorFormat {
+	A1R5G5B5,
+	R5G6B5,
+	R8G8B8,
+	R16F,
+	G16R16F,
+	A16B16G16R16F,
+	R32F,
+	G32R32F,
+	A32B32G32R32F
+}
+}
+namespace IrrAPI::Rendering {
+enum EMaterialFlags {
+	Wireframe,
+	PointCloud,
+	GouraudShading,
+	Lighting,
+	ZBuffer,
+	ZWriteEnable,
+	BackfaceCulling,
+	FrontfaceCulling,
+	BilinearFilter,
+	TrilinearFilter,
+	AnisotropicFilter,
+	FogEnable,
+	NormalizeNormals,
+	TextureWrap
+}
+}
+namespace IrrAPI::Rendering {
+enum EMaterialType {
+	Solid,
+	Solid2Layer,
+	Lightmapped,
+	LightmapAdd,
+	LightmapM2,
+	LightmapM4,
+	LightmapLighting,
+	LightmapLightingM2,
+	LightmapLightingM4,
+	DetailMap,
+	SphereMap,
+	Reflection2Layer,
+	TransparentAddColor,
+	TransparentAlpha,
+	TransparentAlphaRef,
+	TransparentVertexAlpha,
+	TransparentReflection2Layer,
+	NormalMapSolid,
+	NormalMapTransparentAddColor,
+	NormalMapTransparentVertexAlpha,
+	ParallaxMapSolid,
+	ParallaxMapTransparentAddColor,
+	ParallaxMapTransparentVertexAlpha,
+	OneTextureBlend,
+	TransparentVertexAlphaAndAlphaChannel,
+	SolidVertexAlphaTwoTextureBlend,
+	TransparentAlphaChannelRefMovingGrass
+}
+}
+namespace IrrAPI::Rendering {
+enum ETextureClamp {
+	Repeat,
+	Clamp,
+	ClampToEdge,
+	ClampToBorder,
+	Mirror
+}
+}
+namespace IrrAPI::Rendering {
+enum ECullMode {
+	None,
+	Backface,
+	FrontFace
+}
+}
+namespace IrrAPI::Rendering {
+enum EBlendFactor {
+	Zero,
+	One,
+	DstColor,
+	OneMinusDstColor,
+	SrcColor,
+	OneMinusSrcColor,
+	SrcAlpha,
+	OneMinusSrcAlpha,
+	DstAlpha,
+	OneMinusDstAlpha,
+	SrcAlphaSaturate
+}
+}
+namespace IrrAPI::Rendering {
+enum EPrimitiveType {
+	Points,
+	LineStrip,
+	LineLoop,
+	Lines,
+	TriangleStrip,
+	TriangleFan,
+	Triangles,
+	QuadStrip,
+	Quads,
+	Polygon
+}
+}
+namespace IrrAPI::Rendering {
+enum ELightType {
+	Point,
+	Spot,
+	Directional
+}
+}
+namespace IrrAPI::Rendering {
+enum ETransformationState {
+	View,
+	World,
+	Projection
+}
+}
+namespace IrrAPI::Rendering {
+enum EDriverType {
+	Null,
+	OpenGL,
+	DriverShim,
+	Direct3D11
+}
+}
+namespace IrrAPI::Rendering {
+enum ETextureCreationFlag {
+	Always16Bit,
+	Always32Bit,
+	OptimizedForQuality,
+	OptimizedForSpeed,
+	CreateMipMaps,
+	NoAlphaChannel,
+	CreateMipMapsForFoliageAlpha
+}
+}
+enum ShapeType {
+	Box,
+	Sphere,
+	Capsule,
+	Cylinder,
+	Kinematic,
+	Mesh,
+	CharacterAvatar,
+	TriangleMesh
+}
+enum BodyType {
+	Static,
+	Dynamic,
+	Kinematic,
+	TriggerVolume
+}
+enum EmbeddedFileFlags {
+	None,
+	Texture,
+	Sound,
+	SkinnedMesh,
+	ExtensionScript
+}
+enum ENodeCullingMode {
+	Off,
+	Box,
+	FrustumBox,
+	FrustumSphere
+}
+namespace IrrAPI::SceneSystem {
+enum ESceneNodeRenderPass {
+	RTTScene,
+	Camera,
+	Light,
+	Skybox,
+	Auto,
+	Solid,
+	Shadow,
+	Transparent,
+	Overlay2D,
+	ShadowBuffer,
+	AfterZAuto,
+	AfterZSolid,
+	AfterZTransparent
+}
+}
+interface INativeBridge{
+}
+class any{
+	any& opAssign(any&in);
+	void store(?&in);
+	void store(const int64&in);
+	void store(const double&in);
+	bool retrieve(?&out) const;
+	bool retrieve(int64&out) const;
+	bool retrieve(double&out) const;
+}
+class weakref<T>{
+	~weakref();
+	weakref(int&in);
+	weakref(int&in, T@);
+	T@ opImplCast();
+	T@ get() const;
+	weakref<T>& opHndlAssign(const weakref<T>&in);
+	weakref<T>& opAssign(const weakref<T>&in);
+	bool opEquals(const weakref<T>&in) const;
+	weakref<T>& opHndlAssign(T@);
+	bool opEquals(const T@) const;
+}
+class const_weakref<T>{
+	~const_weakref();
+	const_weakref(int&in);
+	const_weakref(int&in, const T@);
+	const T@ opImplCast() const;
+	const T@ get() const;
+	const_weakref<T>& opHndlAssign(const const_weakref<T>&in);
+	const_weakref<T>& opAssign(const const_weakref<T>&in);
+	bool opEquals(const const_weakref<T>&in) const;
+	const_weakref<T>& opHndlAssign(const T@);
+	bool opEquals(const T@) const;
+	const_weakref<T>& opHndlAssign(const weakref<T>&in);
+	bool opEquals(const weakref<T>&in) const;
+}
+[as_value]
+[as_value]
+[as_string]
+[as_string]
+class string{
+	~string();
+	string();
+	int opCmp(const string&in) const;
+	bool opEquals(const string&in) const;
+	string opAdd(const string&in) const;
+	string& opAddAssign(const string&in);
+	string& opAssign(const string&in);
+	uint length() const;
+	bool isEmpty() const;
+	string substr(const uint start, const int count);
+	void insert(uint pos, const string&in);
+	void erase(uint pos, int count = -1);
+	int findFirst(const string&in, uint start = 0) const;
+	int findLast(const string&in, uint start = 0) const;
+	int findFirstOf(const string&in, uint start = 0) const;
+	int findLastOf(const string&in, uint start = 0) const;
+	int findFirstNotOf(const string&in, uint start = 0) const;
+	int findLastNotOf(const string&in, uint start = 0) const;
+	string toLower() const;
+	string toUpper() const;
+	uint8& opIndex(int);
+	const uint8& opIndex(int) const;
+}
+class Span<T>{
+	Span<T>& opAssign(const Span<T>&in);
+	uint length() const;
+	uint length_bytes() const;
+	bool empty() const;
+	T& opIndex(uint);
+	const T& opIndex(uint) const;
+	array<T>@ opCast();
+	const array<T>@ opCast() const;
+}
+class array<T>{
+	array<T>& opAssign(const array<T>&in);
+	bool opEquals(const array<T>&in) const;
+	uint length() const;
+	bool empty() const;
+	void reserve(uint);
+	void resize(uint);
+	void insertAt(uint, const T&in);
+	void insertLast(const T&in);
+	void removeAt(uint);
+	void removeLast();
+	void reverse();
+	int find(const T&in) const;
+	T& opIndex(uint);
+	const T& opIndex(uint) const;
+	Span<T>@ opImplCast();
+	const Span<T>@ opImplCast() const;
+	Span<T>@ opCast();
+	const Span<T>@ opCast() const;
+}
+[as_value]
+class Random{
+	~Random();
+	Random();
+	Random(int);
+	Random& opAssign(const Random&in);
+	void SetSeed(int);
+	int GetSeed();
+	string GetHexString(int, bool);
+	string GetHexString(int);
+	int8 NextByte();
+	int8 NextByte(int8 max);
+	int8 NextByte(int8 min, int8 max);
+	uint8 NextUByte();
+	uint8 NextUByte(uint8 max);
+	uint8 NextUByte(uint8 min, uint8 max);
+	int16 NextInt16();
+	int16 NextInt16(int16 max);
+	int16 NextInt16(int16 min, int16 max);
+	uint16 NextUInt16();
+	uint16 NextUInt16(uint16 max);
+	uint16 NextUInt16(uint16 min, uint16 max);
+	int NextInt();
+	int NextInt(int max);
+	int NextInt(int min, int max);
+	uint NextUInt();
+	uint NextUInt(uint max);
+	uint NextUInt(uint min, uint max);
+	int64 NextInt64();
+	int64 NextInt64(int64 max);
+	int64 NextInt64(int64 min, int64 max);
+	uint64 NextUInt64();
+	uint64 NextUInt64(uint64 max);
+	uint64 NextUInt64(uint64 min, uint64 max);
+	float NextFloat();
+	float NextFloat(float max);
+	float NextFloat(float min, float max);
+	double NextDouble();
+	double NextDouble(double max);
+	double NextDouble(double min, double max);
+	void GetInt8Array(Span<int8>@, int8, int8);
+	void GetUInt8Array(Span<uint8>@, uint8, uint8);
+	void GetInt16Array(Span<int16>@, int16, int16);
+	void GetUInt16Array(Span<uint16>@, uint16, uint16);
+	void GetIntArray(Span<int>@, int, int);
+	void GetUIntArray(Span<uint>@, uint, uint);
+	void GetInt64Array(Span<int64>@, int64, int64);
+	void GetUInt64Array(Span<uint64>@, uint64, uint64);
+	void GetFloatArray(Span<float>@, float, float);
+	void GetDoubleArray(Span<double>@, double, double);
+}
+[as_value]
+class SColor{
+	~SColor();
+	SColor();
+	SColor(uint a, uint r, uint g, uint b);
+	SColor(uint argb);
+	SColor& opAssign(const SColor&in);
+	uint8 getAlpha() const;
+	uint8 getRed() const;
+	uint8 getGreen() const;
+	uint8 getBlue() const;
+	void setAlpha(uint a);
+	void setRed(uint r);
+	void setGreen(uint g);
+	void setBlue(uint b);
+	uint8 getAverage() const;
+	float getLuminance() const;
+	SColor getInterpolated(const SColor&in other, float d) const;
+	SColor getInterpolated_quadratic(const SColor&in c1, const SColor&in c2, float d) const;
+	uint color;
+}
+[as_value]
+class SColorf{
+	~SColorf();
+	SColorf();
+	SColorf(float r, float g, float b, float a);
+	SColorf(const SColor&in);
+	int opCmp(const SColorf&in) const;
+	bool opEquals(const SColorf&in) const;
+	SColorf& opAssign(const SColorf&in);
+	SColor toSColor() const;
+	void set(float r, float g, float b);
+	void set(float a, float r, float g, float b);
+	SColorf getInterpolated(const SColorf&in other, float d) const;
+	SColorf getInterpolated_quadratic(const SColorf&in c1, const SColorf&in c2, float d) const;
+	float r;
+	float g;
+	float b;
+	float a;
+}
+[as_value]
+class aabb3df{
+	~aabb3df();
+	aabb3df();
+	aabb3df(const vector3df&in, const vector3df&in);
+	aabb3df(const vector3df&in);
+	bool opEquals(const aabb3df&in) const;
+	aabb3df& opAssign(const aabb3df&in);
+	void reset(float, float, float);
+	void reset(const vector3df&in);
+	void addInternalPoint(const vector3df&in);
+	void addInternalPoint(float, float, float);
+	void addInternalPoint(const aabb3df&in);
+	bool IsPointInside(const vector3df&in) const;
+	bool IsPointTotallyInside(const vector3df&in) const;
+	bool intersectsBox(const aabb3df&in) const;
+	bool isEnclosedBy(const aabb3df&in) const;
+	vector3df getCenter() const;
+	vector3df getExtent() const;
+	float getVolume() const;
+	float getArea() const;
+	bool hasVolume() const;
+	void repair();
+	vector3df MinEdge;
+	vector3df MaxEdge;
+}
+[as_value]
+class matrix4{
+	~matrix4();
+	matrix4();
+	matrix4(const matrix4&in, eConstructor);
+	bool opEquals(const matrix4&in) const;
+	matrix4 opAdd(const matrix4&in) const;
+	matrix4 opSub(const matrix4&in) const;
+	matrix4 opMul(const matrix4&in) const;
+	matrix4& opAddAssign(const matrix4&in);
+	matrix4& opSubAssign(const matrix4&in);
+	matrix4& opMulAssign(const matrix4&in);
+	matrix4& opAssign(const matrix4&in);
+	float getElement(int Row, int Column) const;
+	void setElement(int Row, int Column, float value);
+	matrix4& setTranslation(const vector3df&in);
+	vector3df getTranslation() const;
+	matrix4& setInverseTranslation(const vector3df&in);
+	matrix4& setScale(float);
+	matrix4& setScale(const vector3df&in);
+	vector3df getScale() const;
+	matrix4& setRotationRadians(const vector3df&in);
+	matrix4& setRotationDegrees(const vector3df&in);
+	matrix4& setInverseRotationRadians(const vector3df&in);
+	matrix4& setInverseRotationDegrees(const vector3df&in);
+	vector3df getRotationDegrees() const;
+	matrix4& makeIdentity();
+	bool isIdentity() const;
+	void transformBox(aabb3df&out) const;
+	void transformVect(vector3df&out) const;
+	void inverseTranslateVect(vector3df&out) const;
+	void inverseRotateVect(vector3df&out) const;
+	void translateVect(vector3df&out) const;
+	void rotateVect(vector3df&out) const;
+	bool getInverse(matrix4&out) const;
+	bool makeInverse();
+	void buildCameraLookAtMatrixLH(vector3df, vector3df, vector3df);
+	void buildCameraLookAtMatrixRH(vector3df, vector3df, vector3df);
+	void buildProjectionMatrixPerspectiveFovLH(float, float, float, float);
+	void buildProjectionMatrixPerspectiveFovRH(float, float, float, float);
+	matrix4 interpolate(const matrix4&in b, float time);
+	float& opIndex(int);
+	const float& opIndex(int) const;
+}
+[as_value]
+class plane3df{
+	~plane3df();
+	plane3df();
+	plane3df(const vector3df&in normal, float d);
+	plane3df(const vector3df&in p1, const vector3df&in p2, const vector3df&in p3);
+	plane3df(float px, float py, float pz, float nx, float ny, float nz);
+	plane3df(const vector3df&in point, const vector3df&in normal);
+	bool opEquals(const plane3df&in) const;
+	plane3df& opAssign(const plane3df&in);
+	void setPlane(const vector3df&in point, const vector3df&in normal);
+	void setPlane(const vector3df&in normal, float d);
+	void setPlane(const vector3df&in p1, const vector3df&in p2, const vector3df&in p3);
+	bool getIntersectionWithLine(const vector3df&in point, const vector3df&in dir, vector3df&out) const;
+	float getKnownIntersectionWithLine(const vector3df&in a, const vector3df&in b) const;
+	bool getIntersectionWithLimitedLine(const vector3df&in a, const vector3df&in b, vector3df&out) const;
+	int classifyPointRelation(const vector3df&in point) const;
+	void recalculateD(const vector3df&in point);
+	vector3df getMemberPoint() const;
+	bool existsIntersection(const plane3df&in other) const;
+	bool getIntersectionWithPlane(const plane3df&in other, vector3df&out, vector3df&out) const;
+	bool getIntersectionWithPlanes(const plane3df&in p1, const plane3df&in p2, vector3df&out) const;
+	bool isFrontFacing(const vector3df&in lookDir) const;
+	float getDistanceTo(const vector3df&in point) const;
+	vector3df Normal;
+	float D;
+}
+[as_value]
+class triangle3df{
+	~triangle3df();
+	triangle3df();
+	triangle3df(const vector3df&in a, const vector3df&in b, const vector3df&in c);
+	bool opEquals(const triangle3df&in) const;
+	triangle3df& opAssign(const triangle3df&in);
+	vector3df getNormal() const;
+	bool isPointInside(const vector3df&in p) const;
+	bool isPointInsideFast(const vector3df&in p) const;
+	vector3df closestPointOnTriangle(const vector3df&in p) const;
+	bool isTotalInsideBox(const aabb3df&in box) const;
+	vector3df pointA;
+	vector3df pointB;
+	vector3df pointC;
+}
+[as_value]
+class line2df{
+	~line2df();
+	line2df();
+	line2df(const vector2df&in s, const vector2df&in e);
+	line2df(float x1, float y1, float x2, float y2);
+	bool opEquals(const line2df&in) const;
+	line2df& opAssign(const line2df&in);
+	void setLine(float xa, float ya, float xb, float yb);
+	void setLine(const vector2df&in s, const vector2df&in e);
+	void setLine(const line2df&in other);
+	double getLength() const;
+	float getLengthSQ() const;
+	vector2df getMiddle() const;
+	vector2df getVector() const;
+	bool intersectWith(const line2df&in other, vector2df&out) const;
+	double getAngleWith(const line2df&in other) const;
+	float getPointOrientation(const vector2df&in p) const;
+	bool isPointOnLine(const vector2df&in p) const;
+	bool isPointBetweenStartAndEnd(const vector2df&in p) const;
+	vector2df getClosestPoint(const vector2df&in p) const;
+	vector2df start;
+	vector2df end;
+}
+[as_value]
+class line3df{
+	~line3df();
+	line3df();
+	line3df(const vector3df&in s, const vector3df&in e);
+	line3df(float x1, float y1, float z1, float x2, float y2, float z2);
+	bool opEquals(const line3df&in) const;
+	line3df& opAssign(const line3df&in);
+	void setLine(float xa, float ya, float za, float xb, float yb, float zb);
+	void setLine(const vector3df&in s, const vector3df&in e);
+	void setLine(const line3df&in other);
+	float getLength() const;
+	float getLengthSQ() const;
+	vector3df getMiddle() const;
+	vector3df getVector() const;
+	bool isPointBetweenStartAndEnd(const vector3df&in p) const;
+	vector3df getClosestPoint(const vector3df&in p) const;
+	bool getIntersectionWithSphere(vector3df sorigin, float sradius, double&out) const;
+	vector3df start;
+	vector3df end;
+}
+[as_value]
+class recti{
+	~recti();
+	recti();
+	recti(int left, int top, int right, int bottom);
+	recti(const position2di&in ul, const position2di&in lr);
+	recti(const position2di&in ul, const dimension2di&in size);
+	int opCmp(const recti&in) const;
+	bool opEquals(const recti&in) const;
+	recti& opAssign(const recti&in);
+	int getWidth() const;
+	int getHeight() const;
+	int getArea() const;
+	bool isPointInside(const position2di&in p) const;
+	bool isRectCollided(const recti&in other) const;
+	void clipAgainst(const recti&in other);
+	bool constrainTo(const recti&in other);
+	void repair();
+	bool isValid() const;
+	position2di getCenter() const;
+	void addInternalPoint(const position2di&in p);
+	void addInternalPoint(int x, int y);
+	position2di UpperLeftCorner;
+	position2di LowerRightCorner;
+}
+class SViewFrustum{
+	~SViewFrustum();
+	SViewFrustum();
+	SViewFrustum(const SViewFrustum&in);
+	SViewFrustum(const matrix4&in);
+	bool opEquals(const SViewFrustum&in) const;
+	SViewFrustum& opAssign(const SViewFrustum&in);
+	plane3df& opIndex(int);
+	const plane3df& opIndex(int) const;
+	plane3df& getPlane(int);
+	const plane3df& getPlane(int) const;
+	void setPlane(int, const plane3df&in);
+	plane3df& getFarPlane();
+	const plane3df& getFarPlane() const;
+	void setFarPlane(const plane3df&in);
+	plane3df& getNearPlane();
+	const plane3df& getNearPlane() const;
+	void setNearPlane(const plane3df&in);
+	plane3df& getLeftPlane();
+	const plane3df& getLeftPlane() const;
+	void setLeftPlane(const plane3df&in);
+	plane3df& getRightPlane();
+	const plane3df& getRightPlane() const;
+	void setRightPlane(const plane3df&in);
+	plane3df& getBottomPlane();
+	const plane3df& getBottomPlane() const;
+	void setBottomPlane(const plane3df&in);
+	plane3df& getTopPlane();
+	const plane3df& getTopPlane() const;
+	void setTopPlane(const plane3df&in);
+	const plane3df& get_FarPlane() const;
+	void set_FarPlane(const plane3df&in);
+	const plane3df& get_NearPlane() const;
+	void set_NearPlane(const plane3df&in);
+	const plane3df& get_LeftPlane() const;
+	void set_LeftPlane(const plane3df&in);
+	const plane3df& get_RightPlane() const;
+	void set_RightPlane(const plane3df&in);
+	const plane3df& get_BottomPlane() const;
+	void set_BottomPlane(const plane3df&in);
+	const plane3df& get_TopPlane() const;
+	void set_TopPlane(const plane3df&in);
+	void setFrom(const matrix4&in);
+	void transform(const matrix4&in);
+	vector3df getFarLeftUp() const;
+	vector3df getFarLeftDown() const;
+	vector3df getFarRightUp() const;
+	vector3df getFarRightDown() const;
+	const aabb3df& getBoundingBox() const;
+	void recalculateBoundingBox();
+	bool isBoxInside(const aabb3df&in) const;
+	string toString() const;
+	vector3df cameraPosition;
+	aabb3df boundingBox;
+}
+[as_value]
+class vector3df{
+	~vector3df();
+	vector3df();
+	vector3df(float);
+	vector3df(float, float, float);
+	int opCmp(const vector3df&in) const;
+	bool opEquals(const vector3df&in) const;
+	vector3df opAdd(const vector3df&in) const;
+	vector3df opSub(const vector3df&in) const;
+	vector3df opDiv(const vector3df&in) const;
+	vector3df opMul(const vector3df&in) const;
+	vector3df& opAddAssign(const vector3df&in);
+	vector3df& opSubAssign(const vector3df&in);
+	vector3df& opDivAssign(const vector3df&in);
+	vector3df& opMulAssign(const vector3df&in);
+	vector3df& opAssign(const vector3df&in);
+	string toString() const;
+	float getLength() const;
+	float getLengthSQ() const;
+	float dotProduct(const vector3df&in) const;
+	vector3df crossProduct(const vector3df&in) const;
+	float getDistanceFrom(const vector3df&in other) const;
+	float getDistanceFromSQ(const vector3df&in other) const;
+	bool isBetweenPoints(const vector3df&in A, vector3df&in B) const;
+	vector3df& normalize();
+	vector3df normalize() const;
+	vector3df& setLength(float length);
+	vector3df& invert();
+	void rotateXZBy(double, vector3df&in center = vector3df());
+	void rotateXYBy(double, vector3df&in center = vector3df());
+	void rotateYZBy(double, vector3df&in center = vector3df());
+	vector3df getInterpolated(vector3df&in other, double dist = 0) const;
+	vector3df getInterpolatedQuadratic(vector3df&in A, vector3df&in B, double dist = 0) const;
+	vector3df& interpolate(vector3df&in A, vector3df&in B, double dist = 0);
+	vector3df getHorizontalAngle() const;
+	vector3df rotationToDirection(vector3df&in forward = vector3df(0, 0, 1)) const;
+	vector3df Min(vector3df&in other) const;
+	vector3df Max(vector3df&in other) const;
+	vector3df opAdd(const float&in) const;
+	vector3df opSub(const float&in) const;
+	vector3df opDiv(const float&in) const;
+	vector3df opMul(const float&in) const;
+	vector3df opMul_r(const float&in) const;
+	vector3df opAdd(const double&in) const;
+	vector3df opSub(const double&in) const;
+	vector3df opDiv(const double&in) const;
+	vector3df opMul(const double&in) const;
+	vector3df opMul_r(const double&in) const;
+	vector3df& opAddAssign(const float&in);
+	vector3df& opSubAssign(const float&in);
+	vector3df& opDivAssign(const float&in);
+	vector3df& opMulAssign(const float&in);
+	vector3df& opAddAssign(const double&in);
+	vector3df& opSubAssign(const double&in);
+	vector3df& opDivAssign(const double&in);
+	vector3df& opMulAssign(const double&in);
+	float X;
+	float Y;
+	float Z;
+}
+[as_value]
+class vector3di{
+	~vector3di();
+	vector3di();
+	vector3di(int);
+	vector3di(int, int, int);
+	int opCmp(const vector3di&in) const;
+	bool opEquals(const vector3di&in) const;
+	vector3di opAdd(const vector3di&in) const;
+	vector3di opSub(const vector3di&in) const;
+	vector3di opDiv(const vector3di&in) const;
+	vector3di opMul(const vector3di&in) const;
+	vector3di& opAddAssign(const vector3di&in);
+	vector3di& opSubAssign(const vector3di&in);
+	vector3di& opDivAssign(const vector3di&in);
+	vector3di& opMulAssign(const vector3di&in);
+	vector3di& opAssign(const vector3di&in);
+	string toString() const;
+	float getLength() const;
+	float getLengthSQ() const;
+	float dotProduct(const vector3di&in) const;
+	vector3di crossProduct(const vector3di&in) const;
+	float getDistanceFrom(const vector3di&in other) const;
+	float getDistanceFromSQ(const vector3di&in other) const;
+	bool isBetweenPoints(const vector3di&in A, vector3di&in B) const;
+	vector3di& normalize();
+	vector3di normalize() const;
+	vector3di& setLength(int length);
+	vector3di& invert();
+	void rotateXZBy(double, vector3di&in center = vector3di());
+	void rotateXYBy(double, vector3di&in center = vector3di());
+	void rotateYZBy(double, vector3di&in center = vector3di());
+	vector3di getInterpolated(vector3di&in other, double dist = 0) const;
+	vector3di getInterpolatedQuadratic(vector3di&in A, vector3di&in B, double dist = 0) const;
+	vector3di& interpolate(vector3di&in A, vector3di&in B, double dist = 0);
+	vector3di getHorizontalAngle() const;
+	vector3di rotationToDirection(vector3di&in forward = vector3di(0, 0, 1)) const;
+	vector3di Min(vector3di&in other) const;
+	vector3di Max(vector3di&in other) const;
+	int X;
+	int Y;
+	int Z;
+}
+[as_value]
+class vector2df{
+	~vector2df();
+	vector2df();
+	vector2df(float);
+	vector2df(float, float);
+	int opCmp(const vector2df&in) const;
+	bool opEquals(const vector2df&in) const;
+	vector2df opAdd(const vector2df&in) const;
+	vector2df opSub(const vector2df&in) const;
+	vector2df opDiv(const vector2df&in) const;
+	vector2df opMul(const vector2df&in) const;
+	vector2df& opAddAssign(const vector2df&in);
+	vector2df& opSubAssign(const vector2df&in);
+	vector2df& opDivAssign(const vector2df&in);
+	vector2df& opMulAssign(const vector2df&in);
+	vector2df& opAssign(const vector2df&in);
+	string toString() const;
+	float getLength() const;
+	float getLengthSQ() const;
+	float dotProduct(const vector2df&in) const;
+	float getDistanceFrom(const vector2df&in other) const;
+	float getDistanceFromSQ(const vector2df&in other) const;
+	vector2df& normalize();
+	vector2df& rotateBy(double degrees, vector2df&in center = vector2df(0));
+	double getAngleTrig() const;
+	double getAngle() const;
+	double getAngle(const vector2df&in b) const;
+	bool isBetweenPoints(const vector2df&in A, vector2df&in B) const;
+	vector2df getInterpolated(vector2df&in other, double dist = 0) const;
+	vector2df getInterpolatedQuadratic(vector2df&in A, vector2df&in B, double dist = 0) const;
+	vector2df& interpolate(vector2df&in A, vector2df&in B, double dist = 0);
+	float X;
+	float Y;
+}
+[as_value]
+class vector2di{
+	~vector2di();
+	vector2di();
+	vector2di(int);
+	vector2di(int, int);
+	int opCmp(const vector2di&in) const;
+	bool opEquals(const vector2di&in) const;
+	vector2di opAdd(const vector2di&in) const;
+	vector2di opSub(const vector2di&in) const;
+	vector2di opDiv(const vector2di&in) const;
+	vector2di opMul(const vector2di&in) const;
+	vector2di& opAddAssign(const vector2di&in);
+	vector2di& opSubAssign(const vector2di&in);
+	vector2di& opDivAssign(const vector2di&in);
+	vector2di& opMulAssign(const vector2di&in);
+	vector2di& opAssign(const vector2di&in);
+	string toString() const;
+	int getLength() const;
+	int getLengthSQ() const;
+	int dotProduct(const vector2di&in) const;
+	int getDistanceFrom(const vector2di&in other) const;
+	int getDistanceFromSQ(const vector2di&in other) const;
+	vector2di& normalize();
+	vector2di& rotateBy(double degrees, vector2di&in center = vector2di(0));
+	double getAngleTrig() const;
+	double getAngle() const;
+	double getAngle(const vector2di&in b) const;
+	bool isBetweenPoints(const vector2di&in A, vector2di&in B) const;
+	vector2di getInterpolated(vector2di&in other, double dist = 0) const;
+	vector2di getInterpolatedQuadratic(vector2di&in A, vector2di&in B, double dist = 0) const;
+	vector2di& interpolate(vector2di&in A, vector2di&in B, double dist = 0);
+	int X;
+	int Y;
+}
+[as_value]
+class quaternion{
+	quaternion();
+	quaternion(float x, float y, float z, float w);
+	quaternion(float x, float y, float z);
+	quaternion(const vector3df&in);
+	quaternion(const matrix4&in);
+	quaternion& opAssign(const quaternion&in);
+	quaternion& opAssign(const matrix4&in);
+	bool opEquals(const quaternion&in) const;
+	bool opNotEquals(const quaternion&in) const;
+	quaternion opAdd(const quaternion&in) const;
+	quaternion opMul(const quaternion&in) const;
+	quaternion opMul(float) const;
+	quaternion& opMulAssign(const quaternion&in);
+	quaternion& opMulAssign(float);
+	vector3df opMul(const vector3df&in) const;
+	quaternion& set(float x, float y, float z);
+	quaternion& set(float x, float y, float z, float w);
+	quaternion& set(const quaternion&in);
+	quaternion& set(const vector3df&in);
+	bool equals(const quaternion&in, float tolerance = 0.000001f) const;
+	quaternion& normalize();
+	quaternion& makeIdentity();
+	quaternion& makeInverse();
+	float dotProduct(const quaternion&in) const;
+	quaternion& lerp(const quaternion&in, const quaternion&in, float);
+	quaternion& slerp(quaternion, const quaternion&in, float, float = 0.05f);
+	quaternion& fromAngleAxis(float, const vector3df&in);
+	void toAngleAxis(float&out, vector3df&out) const;
+	void toEuler(vector3df&out) const;
+	vector3df asEulerDeg() const;
+	void getMatrix(matrix4&out, const vector3df&in center) const;
+	void getMatrix(matrix4&out) const;
+	matrix4 getMatrix() const;
+	void getMatrixCenter(matrix4&out, const vector3df&in center, const vector3df&in translation) const;
+	void getMatrix_transposed(matrix4&out) const;
+	quaternion& rotationFromTo(const vector3df&in, const vector3df&in);
+	float X;
+	float Y;
+	float Z;
+	float W;
+}
+[as_value]
+class dimension2di{
+	~dimension2di();
+	dimension2di();
+	dimension2di(int w, int h);
+	bool opEquals(const dimension2di&in) const;
+	dimension2di opAdd(const dimension2di&in) const;
+	dimension2di& opAddAssign(const dimension2di&in);
+	dimension2di& opAssign(const dimension2di&in);
+	int Width;
+	int Height;
+}
+[as_value]
+class dimension2df{
+	~dimension2df();
+	dimension2df();
+	dimension2df(float w, float h);
+	bool opEquals(const dimension2df&in) const;
+	dimension2df opAdd(const dimension2df&in) const;
+	dimension2df& opAddAssign(const dimension2df&in);
+	dimension2df& opAssign(const dimension2df&in);
+	float Width;
+	float Height;
+}
+[as_value]
+class position2di{
+	~position2di();
+	position2di();
+	position2di(int x, int y);
+	bool opEquals(const position2di&in) const;
+	position2di opAdd(const position2di&in) const;
+	position2di opSub(const position2di&in) const;
+	position2di opMul(const position2di&in) const;
+	const position2di& opAddAssign(const position2di&in);
+	const position2di& opSubAssign(const position2di&in);
+	position2di& opMulAssign(const position2di&in);
+	position2di& opAssign(const position2di&in);
+	int X;
+	int Y;
+}
+[as_value]
+class position2df{
+	~position2df();
+	position2df();
+	position2df(float x, float y);
+	bool opEquals(const position2df&in) const;
+	position2df opAdd(const position2df&in) const;
+	position2df opSub(const position2df&in) const;
+	position2df opMul(const position2df&in) const;
+	const position2df& opAddAssign(const position2df&in);
+	const position2df& opSubAssign(const position2df&in);
+	position2df& opMulAssign(const position2df&in);
+	position2df& opAssign(const position2df&in);
+	float X;
+	float Y;
+}
+class Vertex3D{
+	~Vertex3D();
+	Vertex3D();
+	Vertex3D(vector3df, vector3df, SColorf, vector2df);
+	Vertex3D(vector3df, vector3df, SColor, vector2df);
+	Vertex3D(vector3df, vector3df, vector3df, SColorf, vector2df, vector2df);
+	Vertex3D(vector3df, vector3df, SColorf, vector2df, vector2df);
+	Vertex3D(vector3df, vector3df, SColor, vector2df, vector2df);
+	int opCmp(const Vertex3D&in) const;
+	bool opEquals(const Vertex3D&in) const;
+	Vertex3D& opAssign(const Vertex3D&in);
+	vector3df Position;
+	vector3df Normal;
+	SColorf Color;
+	vector2df TCoord;
+	vector3df Tangent;
+	vector2df TCoord2;
+}
+class Layout{
+	~Layout();
+	Layout();
+	Layout(const string&in, MemberType, MemberKind = MemberKind::Scalar);
+	Layout(const string&in, MemberType, MemberKind, int);
+	Layout(const string&in, uint8, uint8, bool = false);
+	Layout& opAssign(const Layout&in);
+	void addSecondaryLayout(const Layout&in);
+	uint getSecondaryLayoutCount() const;
+	Layout getSecondaryLayout(uint) const;
+	void clearSecondaryLayouts();
+	int size;
+	MemberKind kind;
+	MemberType type;
+	uint8 Rows;
+	uint8 Columns;
+	bool isRowMajor;
+	string name;
+}
+class ProcessedShaderLayoutInfo{
+	ProcessedShaderLayoutInfo& opAssign(const ProcessedShaderLayoutInfo&in);
+	int getBlockSize() const;
+	int get_blockSize() const;
+	bool hasMember(const string&in) const;
+}
+class ShaderBlock{
+	ShaderBlock& opAssign(const ShaderBlock&in);
+	bool hasMember(const string&in) const;
+	uint getSize() const;
+	uint get_size() const;
+	Span<uint8>@ getSpan();
+	Span<uint8>@ get_span();
+	ProcessedShaderLayoutInfo@ getLayoutInfo() const;
+	ProcessedShaderLayoutInfo@ get_layoutInfo() const;
+	void Set(const string&in, bool);
+	void Set(const string&in, int);
+	void Set(const string&in, uint);
+	void Set(const string&in, float);
+	void Set(const string&in, const vector2di&in);
+	void Set(const string&in, const vector2df&in);
+	void Set(const string&in, int, int);
+	void Set(const string&in, float, float);
+	void Set(const string&in, const vector3di&in);
+	void Set(const string&in, const vector3df&in);
+	void Set(const string&in, int, int, int);
+	void Set(const string&in, float, float, float);
+	void Set(const string&in, int, int, int, int);
+	void Set(const string&in, float, float, float, float);
+	void Set(const string&in, const matrix4&in);
+	void Set(const string&in, const SColorf&in);
+	void Set(const string&in, const SColor&in);
+	void set(const string&in, bool);
+	void set(const string&in, int);
+	void set(const string&in, uint);
+	void set(const string&in, float);
+	void set(const string&in, const vector2di&in);
+	void set(const string&in, const vector2df&in);
+	void set(const string&in, int, int);
+	void set(const string&in, float, float);
+	void set(const string&in, const vector3di&in);
+	void set(const string&in, const vector3df&in);
+	void set(const string&in, int, int, int);
+	void set(const string&in, float, float, float);
+	void set(const string&in, int, int, int, int);
+	void set(const string&in, float, float, float, float);
+	void set(const string&in, const matrix4&in);
+	void set(const string&in, const SColorf&in);
+	void set(const string&in, const SColor&in);
+}
+namespace IrrAPI::Filesystem {
+class IReadFile{
+	IrrAPI::Filesystem::IReadFile& opAssign(const IrrAPI::Filesystem::IReadFile&in);
+	int read(Span<uint8>@);
+	int read(Span<uint8>@, int offset);
+	int read(Span<uint8>@, int offset, int size);
+	int read<T>(Span<T>@);
+	T readValue<T>();
+	bool seek(int offset);
+	bool seek(int offset, bool relativeMovement);
+	int64 getSize();
+	int64 getPos();
+	string getFilename();
+	int64 readInt64();
+	uint64 readUInt64();
+	int readInt32();
+	uint readUInt32();
+	int16 readInt16();
+	uint16 readUInt16();
+	int8 readInt8();
+	uint8 readUInt8();
+	float readFloat();
+	double readDouble();
+	IrrAPI::Filesystem::IReadFile@ createLimitedReadFile(int64, string&in);
+}
+}
+namespace IrrAPI::Filesystem {
+class FileList{
+	IrrAPI::Filesystem::FileList& opAssign(const IrrAPI::Filesystem::FileList&in);
+	uint getFileCount();
+	string getFileName(uint);
+	string getFullFileName(uint);
+	bool isDirectory(uint);
+}
+}
+namespace Engine::Audio {
+[as_value]
+class SoundAsset{
+	string GetName() const;
+	float GetLength() const;
+	int GetChannels() const;
+	int GetSampleRate() const;
+}
+}
+namespace Engine::Audio {
+class ISoundInstance{
+	Engine::Audio::SoundType getSoundType() const;
+	void Pause();
+	void Play();
+	void Resume();
+	void Restart();
+	void Loop(bool);
+	void Seek(float);
+	bool IsPlaying() const;
+	bool IsLooping() const;
+	bool IsPaused() const;
+	float RemainingTime() const;
+	float CurrentTime() const;
+	float Length() const;
+	float GetVolume() const;
+	void SetVolume(float);
+	float GetPitch() const;
+	void SetPitch(float);
+}
+}
+namespace Engine::Audio {
+class SoundInstance2D{
+	Engine::Audio::SoundType getSoundType() const;
+	void Pause();
+	void Play();
+	void Resume();
+	void Restart();
+	void Loop(bool);
+	void Seek(float);
+	bool IsPlaying() const;
+	bool IsLooping() const;
+	bool IsPaused() const;
+	float RemainingTime() const;
+	float CurrentTime() const;
+	float Length() const;
+	float GetVolume() const;
+	void SetVolume(float);
+	float GetPitch() const;
+	void SetPitch(float);
+	float getPan() const;
+	float setPan(float);
+}
+}
+namespace Engine::Audio {
+class SoundInstance3D{
+	Engine::Audio::SoundType getSoundType() const;
+	void Pause();
+	void Play();
+	void Resume();
+	void Restart();
+	void Loop(bool);
+	void Seek(float);
+	bool IsPlaying() const;
+	bool IsLooping() const;
+	bool IsPaused() const;
+	float RemainingTime() const;
+	float CurrentTime() const;
+	float Length() const;
+	float GetVolume() const;
+	void SetVolume(float);
+	float GetPitch() const;
+	void SetPitch(float);
+	const Engine::Audio::ISoundInstance@ opCast() const;
+	const Engine::Audio::ISoundInstance@ opImplCast() const;
+	Engine::Audio::ISoundInstance@ opCast();
+	Engine::Audio::ISoundInstance@ opImplCast();
+	void setPosition(vector3df pos);
+	void setPosition(vector3df pos, bool relative);
+	void setDirection(vector3df dir);
+	void setVelocity(vector3df vel);
+	void setDopplerFactor(float factor);
+	void setMaxDistance(float dist);
+	void setMinDistance(float dist);
+	void setMinGain(float gain);
+	void setMaxGain(float gain);
+	void setAttenuationModel(Engine::Audio::AttenuationModel model);
+	vector3df getPosition() const;
+	vector3df getDirection() const;
+	vector3df getVelocity() const;
+	float getDopplerFactor() const;
+	float getMinDistance() const;
+	float getMaxDistance() const;
+	float getMinGain() const;
+	float getMaxGain() const;
+	Engine::Audio::AttenuationModel getAttenuationModel() const;
+}
+}
+namespace IrrAPI::Rendering {
+class Texture{
+	IrrAPI::Rendering::Texture& opAssign(const IrrAPI::Rendering::Texture&in);
+	dimension2di getOriginalSize() const;
+	dimension2di getSize() const;
+	IrrAPI::Rendering::EColorFormat getColorFormat() const;
+	int getPitch() const;
+	bool hasMipMaps() const;
+	void regenerateMipMapLevels();
+	bool isRenderTarget() const;
+	string getName() const;
+}
+}
+namespace IrrAPI::Rendering {
+class Material{
+	~Material();
+	Material();
+	bool opEquals(const IrrAPI::Rendering::Material&in) const;
+	IrrAPI::Rendering::Material& opAssign(const IrrAPI::Rendering::Material&in);
+	void setFlag(IrrAPI::Rendering::EMaterialFlags flag, bool value);
+	bool getFlag(IrrAPI::Rendering::EMaterialFlags flag) const;
+	matrix4 getTextureMatrix(uint index) const;
+	IrrAPI::Rendering::Texture@ getTexture(uint index) const;
+	void setTextureMatrix(uint index, const matrix4&in value);
+	void setTexture(uint index, IrrAPI::Rendering::Texture@ value);
+	bool isTransparent() const;
+	IrrAPI::Rendering::EMaterialType MaterialType;
+	SColor AmbientColor;
+	SColor DiffuseColor;
+	SColor EmissiveColor;
+	SColor SpecularColor;
+	float Shininess;
+	float MaterialTypeParam;
+	float MaterialTypeParam2;
+	float Thickness;
+	bool Wireframe;
+	bool PointCloud;
+	bool GouraudShading;
+	bool Lighting;
+	bool ZWriteEnable;
+	IrrAPI::Rendering::ECullMode CullMode;
+	bool FogEnabled;
+	bool NormalizeNormals;
+	bool ZBuffer;
+}
+}
+namespace IrrAPI::Rendering {
+class IMaterialRenderer{
+	IrrAPI::Rendering::IMaterialRenderer& opAssign(const IrrAPI::Rendering::IMaterialRenderer&in);
+	bool isTransparent() const;
+}
+}
+namespace IrrAPI::Rendering {
+class IndexBuffer{
+	IrrAPI::Rendering::IndexBuffer& opAssign(const IrrAPI::Rendering::IndexBuffer&in);
+	void BufferData(Span<uint16>@ data);
+	void BufferData(Span<uint16>@ data, int offset);
+	void BufferData(Span<uint16>@ data, int offset, int size);
+	int Size() const;
+	void Resize(uint size);
+	void Resize(uint size, bool retainContents);
+	Span<uint16>@ Map();
+	void Clear();
+	void Append(IrrAPI::Rendering::IndexBuffer@ other);
+	void Append(Span<uint16>@ other);
+	void Append(Span<uint16>@ other, int offset);
+	void Append(Span<uint16>@ other, int offset, int size);
+	bool IsDynamic() const;
+}
+}
+namespace IrrAPI::Rendering {
+class VertexBuffer{
+	IrrAPI::Rendering::VertexBuffer& opAssign(const IrrAPI::Rendering::VertexBuffer&in);
+	void BufferData(Span<Vertex3D>@ data);
+	void BufferData(Span<Vertex3D>@ data, int offset);
+	void BufferData(Span<Vertex3D>@ data, int offset, int size);
+	int Size() const;
+	void Resize(uint size);
+	void Resize(uint size, bool retainContents);
+	Span<Vertex3D>@ Map();
+	void Clear();
+	void Append(IrrAPI::Rendering::VertexBuffer@ other);
+	void Append(Span<Vertex3D>@ other);
+	void Append(Span<Vertex3D>@ other, int offset);
+	void Append(Span<Vertex3D>@ other, int offset, int size);
+	bool IsDynamic() const;
+}
+}
+namespace IrrAPI::Rendering {
+class StandardMesh{
+	IrrAPI::Rendering::StandardMesh& opAssign(const IrrAPI::Rendering::StandardMesh&in);
+	IrrAPI::Rendering::Material& getMaterial();
+	const IrrAPI::Rendering::Material& getMaterial() const;
+	const aabb3df& getBoundingBox() const;
+	int getVertexCount() const;
+	int getIndexCount() const;
+	IrrAPI::Rendering::IndexBuffer@ getIndices();
+	const IrrAPI::Rendering::IndexBuffer@ getIndices() const;
+	void setBoundingBox(const aabb3df&in);
+	void recalculateBoundingBox();
+	IrrAPI::Rendering::VertexBuffer@ getVertexBuffer();
+	const IrrAPI::Rendering::VertexBuffer@ getVertexBuffer() const;
+}
+}
+namespace IrrAPI::Rendering {
+[as_value]
+class Light{
+	~Light();
+	Light();
+	IrrAPI::Rendering::Light& opAssign(const IrrAPI::Rendering::Light&in);
+	SColorf AmbientColor;
+	SColorf DiffuseColor;
+	SColorf SpecularColor;
+	vector3df Attenuation;
+	float OuterCone;
+	float InnerCone;
+	float Falloff;
+	vector3df Position;
+	vector3df Direction;
+	float Radius;
+	IrrAPI::Rendering::ELightType Type;
+	bool CastShadows;
+}
+}
+namespace IrrAPI::Rendering {
+class VideoDriver{
+	IrrAPI::Rendering::VideoDriver& opAssign(const IrrAPI::Rendering::VideoDriver&in);
+	void beginScene();
+	void beginScene(bool);
+	void beginScene(bool, bool);
+	void beginScene(bool, bool, SColor);
+	bool endScene();
+	void clearZBuffer();
+	void PushGPUNotification(const string&in);
+	void PopGPUNotification();
+	void setTransform(IrrAPI::Rendering::ETransformationState, const matrix4&in);
+	matrix4 getTransform(IrrAPI::Rendering::ETransformationState) const;
+	void setDrawEverythingAsWireFrame(bool);
+	bool getDrawEverythingAsWireFrame() const;
+	void setInvertedCullingMode(bool);
+	void setInvertedDepthTest(bool);
+	void setMaterial(const IrrAPI::Rendering::Material&in);
+	IrrAPI::Rendering::IMaterialRenderer@ getMaterialRenderer(int index);
+	IrrAPI::Rendering::Texture@ findTexture(const string&in name);
+	IrrAPI::Rendering::Texture@ getTexture(const string&in name);
+	IrrAPI::Rendering::Texture@ getTexture(uint idx);
+	uint getTextureCount();
+	void renameTexture(IrrAPI::Rendering::Texture@, const string&in);
+	IrrAPI::Rendering::Texture@ addRenderTargetTexture(const string&in name, const dimension2di&in size, IrrAPI::Rendering::EColorFormat fmt);
+	void removeTexture(IrrAPI::Rendering::Texture@);
+	IrrAPI::Rendering::VertexBuffer@ CreateVertexBuffer(bool);
+	IrrAPI::Rendering::VertexBuffer@ CreateVertexBuffer();
+	IrrAPI::Rendering::IndexBuffer@ CreateIndexBuffer(bool);
+	IrrAPI::Rendering::IndexBuffer@ CreateIndexBuffer();
+	bool setRenderTarget(IrrAPI::Rendering::Texture@);
+	bool setRenderTarget(IrrAPI::Rendering::Texture@, bool);
+	bool setRenderTarget(IrrAPI::Rendering::Texture@, bool, bool);
+	bool setRenderTarget(IrrAPI::Rendering::Texture@, bool, bool, SColor);
+	IrrAPI::Rendering::Texture@ getRenderTarget();
+	void setViewPort(const recti&in);
+	recti getViewPort() const;
+	dimension2di getScreenSize() const;
+	dimension2di getCurrentRenderTargetSize() const;
+	IrrAPI::Rendering::EColorFormat getColorFormat() const;
+	int getFPS() const;
+	uint getPrimitiveCountDrawn() const;
+	uint getMaxPrimitiveCount() const;
+	void draw3DTextBillboard(vector3df&in, string&in, SColorf);
+	void draw3DLine(vector3df&in, vector3df&in);
+	void draw3DLine(vector3df&in, vector3df&in, SColor);
+	void draw3DTriangle(const triangle3df&in);
+	void draw3DTriangle(const triangle3df&in, SColor);
+	void draw3DBox(const aabb3df&in);
+	void draw3DBox(const aabb3df&in, SColor);
+	void drawVertexBufferList(IrrAPI::Rendering::VertexBuffer@, IrrAPI::Rendering::IndexBuffer@, int, IrrAPI::Rendering::EPrimitiveType);
+	void drawIndexedTriangleList(IrrAPI::Rendering::VertexBuffer@, IrrAPI::Rendering::IndexBuffer@, int);
+	void drawMesh(IrrAPI::Rendering::StandardMesh@);
+	void draw2DLine(position2di&in, position2di&in, SColor);
+	void draw2DRectangle(SColor, recti&in);
+	void draw2DRectangle(recti&in, SColor, SColor, SColor, SColor);
+	void draw2DImage(IrrAPI::Rendering::Texture@, position2di&in);
+	void draw2DImage(IrrAPI::Rendering::Texture@, position2di&in, recti&in, SColor, bool);
+	void draw2DImage(IrrAPI::Rendering::Texture@, recti&in, recti&in, SColor, bool);
+	IrrAPI::Rendering::Texture@ addTexture(const string&in name, const dimension2di&in size, IrrAPI::Rendering::EColorFormat fmt);
+	void removeAllTextures();
+	string getVendorInfo() const;
+	IrrAPI::Rendering::EDriverType getDriverType() const;
+	bool setClipPlane(uint, plane3df&in, bool);
+	void enableClipPlane(uint, bool);
+	void setTextureCreationFlag(IrrAPI::Rendering::ETextureCreationFlag, bool);
+	bool getTextureCreationFlag(IrrAPI::Rendering::ETextureCreationFlag) const;
+	void enableShadowMap(bool);
+	bool isShadowMapEnabled();
+	void setAllowZWriteOnTransparent(bool);
+	void deleteAllDynamicLights();
+	void addDynamicLight(const IrrAPI::Rendering::Light&in);
+	uint getMaxDynamicLightCount() const;
+	uint getDynamicLightCount() const;
+	const IrrAPI::Rendering::Light& getDynamicLight(uint index) const;
+	void setAmbientLight(const SColorf&in color);
+	void setAmbientLight(const SColor&in color);
+	SColorf getAmbientLight() const;
+	void getFog(SColor&out color, bool&out linearFog, float&out fogStart, float&out fogEnd, float&out fogDensity, bool&out pixelFog, bool&out rangeFog, bool&out fogEnable, bool&out fogGloballyEnabled) const;
+	void SetFog();
+	void SetFog(SColor);
+	void SetFog(SColor, bool);
+	void SetFog(SColor, bool, float);
+	void SetFog(SColor, bool, float, float);
+	void SetFog(SColor, bool, float, float, float);
+	void SetFog(SColor, bool, float, float, float, bool);
+	void SetFog(SColor, bool, float, float, float, bool, bool);
+	void setUseGlobalFogFlag(bool, bool);
+	void getUseGlobalFogFlag(bool&out, bool&out);
+	void setWindData(float, float);
+	void getWindData(float&out, float&out);
+}
+}
+class PhysicsShape{
+	ShapeType getShapeType() const;
+	PhysicsRigidBody@ getBody() const;
+	void setFriction(float);
+	float getFriction() const;
+	void setRestitution(float);
+	float getRestitution() const;
+	void setDensity(float, bool updateMass = true);
+	float getDensity() const;
+	void setIsTrigger(bool);
+	bool isTrigger() const;
+	void setCollisionFilter(const CollisionFilter&in);
+	CollisionFilter getCollisionFilter() const;
+	vector3df getAABBMin() const;
+	vector3df getAABBMax() const;
+}
+class PhysicsRigidBody{
+	BodyType getBodyType() const;
+	void setBodyType(BodyType);
+	vector3df getPosition() const;
+	void setPosition(const vector3df&in, bool teleport = true);
+	vector3df getRotation() const;
+	void setRotation(const vector3df&in);
+	quaternion getRotationQuat() const;
+	void setRotationQuat(const quaternion&in);
+	matrix4 getTransformation() const;
+	vector3df getLinearVelocity() const;
+	void setLinearVelocity(const vector3df&in);
+	vector3df getAngularVelocity() const;
+	void setAngularVelocity(const vector3df&in);
+	void applyForce(const vector3df&in, bool wake = true);
+	void applyForceAtPosition(const vector3df&in, const vector3df&in, bool wake = true);
+	void applyTorque(const vector3df&in, bool wake = true);
+	void applyLinearImpulse(const vector3df&in, bool wake = true);
+	void applyLinearImpulseAtPosition(const vector3df&in, const vector3df&in, bool wake = true);
+	void applyAngularImpulse(const vector3df&in, bool wake = true);
+	void clearForces();
+	float getMass() const;
+	void setMass(float);
+	float getLinearDamping() const;
+	void setLinearDamping(float);
+	float getAngularDamping() const;
+	void setAngularDamping(float);
+	float getGravityScale() const;
+	void setGravityScale(float);
+	bool isAwake() const;
+	void setAwake(bool);
+	bool isSleepEnabled() const;
+	void setSleepEnabled(bool);
+	bool isFixedRotation() const;
+	void setFixedRotation(bool);
+	bool isBullet() const;
+	void setBullet(bool);
+	PhysicsShape@ addBoxShape(const vector3df&in halfExtents, const vector3df&in localOffset = vector3df(0,0,0), const quaternion&in localRot = quaternion(), float density = 1.0f, float friction = 0.6f, float restitution = 0.0f);
+	PhysicsShape@ addSphereShape(float radius, const vector3df&in localOffset = vector3df(0,0,0), float density = 1.0f, float friction = 0.6f, float restitution = 0.0f);
+	PhysicsShape@ addCapsuleShape(float radius, float height, const vector3df&in localOffset = vector3df(0,0,0), const quaternion&in localRot = quaternion(), float density = 1.0f, float friction = 0.6f, float restitution = 0.0f);
+	PhysicsShape@ addCylinderShape(float radius, float height, const vector3df&in localOffset = vector3df(0,0,0), const quaternion&in localRot = quaternion(), float density = 1.0f, float friction = 0.6f, float restitution = 0.0f);
+	int getShapeCount() const;
+	PhysicsShape@ getShape(int);
+	void removeShape(PhysicsShape@);
+	void setCollisionFilter(const CollisionFilter&in);
+	CollisionFilter getCollisionFilter() const;
+	uint getLastImpactTime() const;
+	float getLastImpactForce() const;
+}
+class PhysicsWorld{
+	void step(float);
+	void stepMilliseconds(float);
+	void setGravity(const vector3df&in);
+	void setGravity(float);
+	vector3df getGravity() const;
+	void setFixedTimeStep(float);
+	float getFixedTimeStep() const;
+	void setSubStepCount(int);
+	int getSubStepCount() const;
+	void setPaused(bool);
+	bool isPaused() const;
+	PhysicsRigidBody@ createRigidBody(const RigidBodyDesc&in desc = RigidBodyDesc());
+	void destroyRigidBody(PhysicsRigidBody@);
+	int getRigidBodyCount() const;
+	PhysicsRigidBody@ getRigidBody(int);
+	void removeAllBodies();
+	bool raycastClosest(const vector3df&in, const vector3df&in, RaycastHit&out, const CollisionFilter&in filter = CollisionFilter()) const;
+	bool sweepSphereClosest(const vector3df&in, const vector3df&in, float, SweepHit&out, const CollisionFilter&in filter = CollisionFilter()) const;
+	bool sweepBoxClosest(const vector3df&in, const vector3df&in, const vector3df&in, const quaternion&in, SweepHit&out, const CollisionFilter&in filter = CollisionFilter()) const;
+	bool sweepCapsuleClosest(const vector3df&in, const vector3df&in, float, float, const quaternion&in, SweepHit&out, const CollisionFilter&in filter = CollisionFilter()) const;
+	void setContactBeginCallback(OnContactCallback@);
+	void setContactEndCallback(OnContactCallback@);
+	void setContactHitCallback(OnContactCallback@);
+	void setTriggerEnterCallback(OnTriggerCallback@);
+	void setTriggerExitCallback(OnTriggerCallback@);
+	void shutdown();
+}
+class CollisionFilter{
+	~CollisionFilter();
+	CollisionFilter();
+	void setGroup(int);
+	int getGroup() const;
+	void setCategoryBit(int, bool);
+	void setMaskBit(int, bool);
+	bool canCollideWith(const CollisionFilter&in) const;
+}
+class RaycastHit{
+	PhysicsRigidBody@ getBody();
+	PhysicsShape@ getShape();
+	bool hit;
+	vector3df point;
+	vector3df normal;
+	float distance;
+	float fraction;
+	int triangleIndex;
+}
+class SweepHit{
+	PhysicsRigidBody@ getBody();
+	PhysicsShape@ getShape();
+	bool hit;
+	vector3df point;
+	vector3df normal;
+	float distance;
+	float fraction;
+	int triangleIndex;
+}
+class CollisionEvent{
+	PhysicsRigidBody@ getBodyA();
+	PhysicsRigidBody@ getBodyB();
+	PhysicsShape@ getShapeA();
+	PhysicsShape@ getShapeB();
+	vector3df point;
+	vector3df normal;
+	float approachSpeed;
+}
+class TriggerEvent{
+	PhysicsRigidBody@ getTriggerBody();
+	PhysicsRigidBody@ getOtherBody();
+	PhysicsShape@ getTriggerShape();
+	PhysicsShape@ getOtherShape();
+	bool isEnter;
+}
+class RigidBodyDesc{
+	BodyType type;
+	vector3df position;
+	vector3df rotation;
+	vector3df linearVelocity;
+	vector3df angularVelocity;
+	float linearDamping;
+	float angularDamping;
+	float gravityScale;
+	bool allowSleep;
+	bool isAwake;
+	bool fixedRotation;
+	bool isBullet;
+}
+class DynamicBody{
+	DynamicBody(const ShapeType, const vector3df&in, const vector3df&in, const vector3df&in, const float, const bool);
+	vector3df getPosition();
+	void setPosition(vector3df, bool = true);
+	vector3df getRotation();
+	void setRotation(vector3df);
+	matrix4 getTransformation();
+	bool isFixedRotation();
+	void setFixedRotation(bool);
+	ShapeType getShapeType();
+	BodyType getBodyType();
+	uint getLastImpactTime();
+	void setLastImpactTime(uint);
+	float getLastImpactForce();
+	void addForce(vector3df posFrom, vector3df posTo, float force);
+	void setLinearVelocity(vector3df vel);
+	vector3df getLinearVelocity();
+	bool enableCharacterMover();
+	bool getGroundSupportNormal(const vector3df&in, const vector3df&in, vector3df&out);
+}
+class PhysicsSimulation{
+	PhysicsSimulation& opAssign(const PhysicsSimulation&in);
+	int getDynamicBodyCount();
+	void removeBody(DynamicBody@);
+	DynamicBody@ addDynamicBody(ShapeType, const vector3df&in, const vector3df&in, const vector3df&in, float, bool);
+	DynamicBody@ getBody(int);
+	int getTargetSimulationFreq() const;
+	void setTargetSimulationFreq(int);
+	bool collidesRayWithWorld(const vector3df&in, const vector3df&in, vector3df&out);
+	void setGravity(const vector3df&in);
+	void setGravity(float);
+	vector3df getGravity();
+	void step(float);
+	Engine::Physics::TraceBuilder@ traceBuilder();
+}
+namespace Engine::Physics {
+[as_value]
+class TraceResult{
+	~TraceResult();
+	TraceResult();
+	Engine::Physics::TraceResult& opAssign(const Engine::Physics::TraceResult&in);
+	vector3df Direction;
+	vector3df EndPosition;
+	vector3df StartPosition;
+	float Fraction;
+	int TriangleIndex;
+	int ShapeIndex;
+	bool Hit;
+	bool StartedSolid;
+	vector3df HitPosition;
+	vector3df HitNormal;
+	int64 CollisionMask;
+	int64 CollisionCategory;
+	PhysicsRigidBody@ Body;
+}
+}
+namespace Engine::Physics {
+class TraceBuilder{
+	Engine::Physics::TraceBuilder& opAssign(const Engine::Physics::TraceBuilder&in);
+	Engine::Physics::TraceBuilder@ hitTriggers(bool);
+	Engine::Physics::TraceBuilder@ onlyHitTriggers(bool);
+	Engine::Physics::TraceBuilder@ ignoreDynamic(bool);
+	Engine::Physics::TraceBuilder@ ignoreKinematic(bool);
+	Engine::Physics::TraceBuilder@ ignoreStatic(bool);
+	Engine::Physics::TraceBuilder@ UseHitPosition(bool);
+	Engine::Physics::TraceBuilder@ SetCollisionMask(uint64, uint64);
+	Engine::Physics::TraceBuilder@ ExcludeCollisionMask(uint64, uint64);
+	Engine::Physics::TraceBuilder@ Radius(float);
+	Engine::Physics::TraceBuilder@ FromTo(const vector3df&in, const vector3df&in);
+	Engine::Physics::TraceBuilder@ FromTo(const line3df&in);
+	Engine::Physics::TraceBuilder@ From(const vector3df&in);
+	Engine::Physics::TraceBuilder@ To(const vector3df&in);
+	Engine::Physics::TraceBuilder@ Rotate(const quaternion&in);
+	Engine::Physics::TraceBuilder@ Rotate(const vector3df&in);
+	Engine::Physics::TraceBuilder@ IgnoreBody(PhysicsRigidBody@);
+	Engine::Physics::TraceBuilder@ IgnoreBody(DynamicBody@);
+	Engine::Physics::TraceBuilder@ BodyShape(PhysicsRigidBody@ body, const vector3df&in);
+	Engine::Physics::TraceBuilder@ Box(const aabb3df&in);
+	Engine::Physics::TraceBuilder@ Box(const vector3df&in, const vector3df&in);
+	Engine::Physics::TraceBuilder@ Sphere(float);
+	Engine::Physics::TraceBuilder@ Capsule(const vector3df&in, const vector3df&in, float);
+	Engine::Physics::TraceBuilder@ Cone(float, float);
+	Engine::Physics::TraceBuilder@ Cylinder(float, float);
+	Engine::Physics::TraceBuilder@ ConvexHull(const array<vector3df>&in);
+	Engine::Physics::TraceBuilder@ Ray(const line3df&in);
+	Engine::Physics::TraceBuilder@ Ray(const vector3df&in, const vector3df&in);
+	array<Engine::Physics::TraceResult>@ RunAll();
+	Engine::Physics::TraceResult Run();
+	array<Engine::Physics::TraceResult>@ RunBounded();
+	array<Engine::Physics::TraceResult>@ RunBounded(int);
+}
+}
+class FlaceSerializer{
+	void WriteS32(int v);
+	void WriteU32(uint v);
+	void WriteS16(int16 v);
+	void WriteU16(uint16 v);
+	void WriteF32(float v);
+	void WriteBool(bool v);
+	void WriteByte(uint8 v);
+	void WriteString(const string&in);
+	void WriteColorF(const SColorf&in);
+	void Write2DVectF(const vector2df&in);
+	void Write3DVectF(const vector3df&in);
+	void WriteMatrix(const matrix4&in);
+	void WriteQuaternion(const quaternion&in);
+	void WriteBox(const aabb3df&in);
+	void WriteMaterial(const IrrAPI::Rendering::Material&in);
+	void WriteTextureRef(IrrAPI::Rendering::Texture@ tex);
+	void WriteFileRef(const string&in);
+	int getFilePosition() const;
+	void updateS32At(int newvalue, int position) const;
+	void WriteBytes(const Span<uint8>@ bytes, uint count);
+	void WriteDataFileRefFromFilename(string, EmbeddedFileFlags);
+}
+class FlaceDeserializer{
+	int ReadS32();
+	uint ReadU32();
+	int16 ReadS16();
+	uint16 ReadU16();
+	float ReadF32();
+	bool ReadBool();
+	uint8 ReadByte();
+	string ReadString();
+	SColorf ReadColorF();
+	vector2df Read2DVectF();
+	vector3df Read3DVectF();
+	matrix4 ReadMatrix();
+	quaternion ReadQuaternion();
+	aabb3df ReadBox();
+	string ReadFileRef();
+	IrrAPI::Rendering::Texture@ ReadTextureRef();
+	IrrAPI::Rendering::Material ReadMaterial();
+	int getVersionRead() const;
+	bool IsEndReached() const;
+	int getCurrentTagLen() const;
+	int getNextTagPos() const;
+	void SkipToNextTag() const;
+	void SkipToPosition(int pos) const;
+	void reset() const;
+	void JumpBackFromTagReading() const;
+	void ReadBytes(Span<uint8>@ bytes, uint count);
+}
+class IAttributes{
+	uint getAttributeCount() const;
+	string getAttributeName(int);
+	AttributeType getAttributeType(const string&in);
+	AttributeType getAttributeType(int);
+	string getAttributeTypeString(const string&in);
+	string getAttributeTypeString(int);
+	bool attributeExists(const string&in);
+	int findAttribute(const string&in);
+	void clear();
+	void addInt(const string&in, int);
+	void setAttribute(const string&in, int);
+	void addFloat(const string&in, float);
+	void setAttribute(const string&in, float);
+	void addString(const string&in, const string&in);
+	void setAttribute(const string&in, const string&in);
+	void addColor(const string&in, const SColorf&in);
+	void setAttribute(const string&in, SColorf);
+	void addColor(const string&in, const SColor&in);
+	void setAttribute(const string&in, SColor);
+	void addColorf(const string&in, const SColorf&in);
+	void addVector3d(const string&in, const vector3df&in);
+	void setAttribute(const string&in, vector3df);
+	void addBox3d(const string&in, const aabb3df&in);
+	void addMatrix(const string&in, const matrix4&in);
+	void setAttribute(const string&in, matrix4);
+	void addPlane3d(const string&in, const plane3df&in);
+	void setAttribute(const string&in, plane3df);
+	void addTriangle3d(const string&in, const triangle3df&in);
+	void setAttribute(const string&in, triangle3df);
+	void addLine2d(const string&in, const line2df&in);
+	void setAttribute(const string&in, line2df);
+	void addLine3d(const string&in, const line3df&in);
+	void setAttribute(const string&in, line3df);
+	void addRect(const string&in, const recti&in);
+	void setAttribute(const string&in, recti);
+	void addPosition2d(const string&in, const position2di&in);
+	void setAttribute(const string&in, position2di);
+	void addBool(const string&in, bool);
+	bool getAttributeAsBool(const string&in);
+	bool getAttributeAsBool(const int);
+	void setAttribute(const string&in, bool);
+	void addBinary(const string&in, const Span<uint8>@);
+	void getAttributeAsInt(const string&in, int&out);
+	void getAttributeAsInt(int, int&out);
+	void getAttributeAsFloat(const string&in, float&out);
+	void getAttributeAsFloat(int, float&out);
+	void getAttributeAsString(const string&in, string&out);
+	void getAttributeAsString(int, string&out);
+	void getAttributeAsVector3d(const string&in, vector3df&out);
+	void getAttributeAsVector3d(int, vector3df&out);
+}
+interface ISerializable{
+	void serialize(FlaceSerializer@);
+	void deserialize(FlaceDeserializer@);
+}
+interface IScriptAttributeSerializable{
+	void serializeAttributes(IAttributes@);
+	void deserializeAttributes(IAttributes@);
+}
+class IAnimator{
+	bool isInEditor() const;
+	void executeAction(ICCActionHandler@, ISceneNode@);
+	IrrAPI::SceneSystem::SceneManager@ getSceneManager() const;
+	bool isSameAnimatedNode(ISceneNode@);
+	ISceneNode@ getAnimatedNode() const;
+}
+class ISceneNode{
+	void opCast(?&out) const;
+	ISceneNode& opAssign(const ISceneNode&in);
+	string getName() const;
+	void setName(const string&in);
+	bool isVisible() const;
+	bool isTrulyVisible() const;
+	ISceneNode@ getParent() const;
+	aabb3df getNodeBoundingBox() const;
+	aabb3df getTransformedBoundingBox() const;
+	NodeType getType() const;
+	void setVisible(bool);
+	void setNodeBoundingBox(aabb3df&in);
+	vector3df getPosition() const;
+	void setPosition(vector3df);
+	vector3df getRotation() const;
+	void setRotation(vector3df);
+	void setScale(vector3df);
+	vector3df getScale() const;
+	vector3df getAbsolutePosition() const;
+	void updateAbsolutePosition();
+	matrix4 getAbsoluteTransformation() const;
+	void setParent(ISceneNode@);
+	void addChild(ISceneNode@);
+	void setID(int);
+	int getID() const;
+	void remove();
+	void removeAnimator(IAnimator@);
+	const IAnimator@ findAnimator(AnimType) const;
+	const T@ findAnimatorOf<T>(bool checkDerived = true) const;
+	array<T>@ getAllAnimatorsOf<T>() const;
+	array<const IAnimator@>@ getAllAnimators() const;
+	IAnimator@ findAnimator(AnimType);
+	T@ findAnimatorOf<T>(bool checkDerived = true);
+	array<T>@ getAllAnimatorsOf<T>();
+	array<IAnimator@>@ getAllAnimators();
+	const T@ as<T>(bool checkDerived = true) const;
+	const T@ castTo<T>(bool checkDerived = true) const;
+	T@ as<T>(bool checkDerived = true);
+	T@ castTo<T>(bool checkDerived = true);
+	void addAnimator(IAnimator@);
+	void setAutomaticCulling(ENodeCullingMode);
+	ENodeCullingMode getAutomaticCulling() const;
+	LightNode@ opCast();
+	const LightNode@ opCast() const;
+	IrrAPI::SceneSystem::SceneManager@ getSceneManager() const;
+}
+class LightNode{
+	LightNode& opAssign(const LightNode&in);
+	string getName() const;
+	void setName(const string&in);
+	bool isVisible() const;
+	bool isTrulyVisible() const;
+	ISceneNode@ getParent() const;
+	aabb3df getNodeBoundingBox() const;
+	aabb3df getTransformedBoundingBox() const;
+	NodeType getType() const;
+	void setVisible(bool);
+	void setNodeBoundingBox(aabb3df&in);
+	vector3df getPosition() const;
+	void setPosition(vector3df);
+	vector3df getRotation() const;
+	void setRotation(vector3df);
+	void setScale(vector3df);
+	vector3df getScale() const;
+	vector3df getAbsolutePosition() const;
+	void updateAbsolutePosition();
+	matrix4 getAbsoluteTransformation() const;
+	void setParent(ISceneNode@);
+	void addChild(ISceneNode@);
+	void setID(int);
+	int getID() const;
+	void remove();
+	void removeAnimator(IAnimator@);
+	const IAnimator@ findAnimator(AnimType) const;
+	const T@ findAnimatorOf<T>(bool checkDerived = true) const;
+	array<T>@ getAllAnimatorsOf<T>() const;
+	array<const IAnimator@>@ getAllAnimators() const;
+	IAnimator@ findAnimator(AnimType);
+	T@ findAnimatorOf<T>(bool checkDerived = true);
+	array<T>@ getAllAnimatorsOf<T>();
+	array<IAnimator@>@ getAllAnimators();
+	const T@ as<T>(bool checkDerived = true) const;
+	const T@ castTo<T>(bool checkDerived = true) const;
+	T@ as<T>(bool checkDerived = true);
+	T@ castTo<T>(bool checkDerived = true);
+	void addAnimator(IAnimator@);
+	void setAutomaticCulling(ENodeCullingMode);
+	ENodeCullingMode getAutomaticCulling() const;
+	ISceneNode@ opImplCast();
+	const ISceneNode@ opImplCast() const;
+	SColorf get_DiffuseColor() const;
+	void set_DiffuseColor(SColorf);
+	SColorf get_AmbientColor() const;
+	void set_AmbientColor(SColorf);
+	SColorf get_SpecularColor() const;
+	void set_SpecularColor(SColorf);
+	float get_Radius() const;
+	void set_Radius(float);
+	vector3df get_Direction() const;
+	void set_Direction(vector3df);
+	LightType get_LightType() const;
+	void set_LightType(LightType);
+	void enableCastShadow(bool = true);
+	bool getCastShadow() const;
+}
+interface IScriptCloneable{
+	INativeBridge@ createClone();
+}
+class ICCActionHandler{
+	ICCActionHandler@ createClone();
+	void execute(ISceneNode@);
+	int getActionCount();
+	IAction@ getAction(int);
+	void addAction(IAction@);
+	void removeAction(int);
+	void removeAction(IAction@);
+	IAction@ findAction(ICCActionType);
+	void insertAction(IAction@, int);
+	void serialize(FlaceSerializer@);
+	void deserialize(FlaceDeserializer@);
+	IAction@ createAction(ICCActionType);
+	void replaceAllReferencedIds(int, int);
+}
+class IAction{
+	ICCActionType getType();
+	IAction@ createClone();
+	void execute(ISceneNode@);
+	void serializeAttributes(IAttributes@);
+	void deserializeAttributes(IAttributes@);
+}
+interface IScriptAnimatorActions{
+	IAction@ findAction(ICCActionType);
+	void replaceAllReferencedIds(int, int);
+}
+class Camera{
+	Camera& opAssign(const Camera&in);
+	matrix4 getProjectionMatrix() const;
+	matrix4 getViewMatrix() const;
+	vector3df getForward() const;
+	vector3df getUpVector() const;
+	float getNearValue() const;
+	float getFarValue() const;
+	float getAspectRatio() const;
+	float getFOV() const;
+	SViewFrustum getViewFrustum(bool recalculate) const;
+	bool isOrthogonal() const;
+	vector3df getAbsolutePosition() const;
+	const ISceneNode@ getAssociatedSceneNode() const;
+	ISceneNode@ getAssociatedSceneNode();
+	bool opEquals(const Camera@) const;
+}
+interface ICamera{
+	matrix4 getProjectionMatrix() const;
+	matrix4 getViewMatrix() const;
+	vector3df getForward() const;
+	vector3df getUpVector() const;
+	float getNearValue() const;
+	float getFarValue() const;
+	float getAspectRatio() const;
+	float getFOV() const;
+	SViewFrustum getViewFrustum(bool recalculate) const;
+	bool isOrthogonal() const;
+	vector3df getAbsolutePosition() const;
+	const ISceneNode@ getAssociatedSceneNode() const;
+	ISceneNode@ getAssociatedSceneNode();
+}
+[as_value]
+class NativeNodeInformation{
+	~NativeNodeInformation();
+	NativeNodeInformation();
+	NativeNodeInformation& opAssign(const NativeNodeInformation&in);
+	string Name;
+	int Type;
+	int ID;
+	vector3df Position;
+	vector3df Rotation;
+	vector3df Scale;
+	bool Visible;
+	int cullingMode;
+	ISceneNode@ Parent;
+}
+namespace IrrAPI::SceneSystem {
+class SceneManager{
+	IrrAPI::SceneSystem::SceneManager& opAssign(const IrrAPI::SceneSystem::SceneManager&in);
+	uint registerNodeForRendering(ISceneNode@, IrrAPI::SceneSystem::ESceneNodeRenderPass);
+	PhysicsSimulation@ getPhysicsSimulation();
+	ISceneNode@ findNodeByName(const string&in);
+	uint getStartTime() const;
+	bool isPathCamera(ISceneNode@);
+	bool isActivePathCamera(ISceneNode@);
+	bool hasActiveCamera() const;
+	void setPathCameraTarget(ISceneNode@, const vector3df&in);
+	void switchToPathCamera(const string&in);
+}
+}
+funcdef void OnContactCallback(const CollisionEvent&in);
+funcdef void OnTriggerCallback(const TriggerEvent&in);
+string toString(const int8&in);
+string toString(const uint8&in);
+string toString(const int16&in);
+string toString(const uint16&in);
+string toString(const int&in);
+string toString(const uint&in);
+string toString(const int64&in);
+string toString(const uint64&in);
+string toString(const float&in);
+string toString(const double&in);
+namespace IrrAPI::Time { uint64 getRealTimeMS(); }
+namespace IrrAPI::Time { uint64 getVirtualTimeMS(); }
+namespace IrrAPI::Time { float getVirtualTimerSpeed(); }
+namespace IrrAPI::Time { void setVirtualTimerSpeed(float); }
+float fpFromIEEE(uint);
+uint fpToIEEE(float);
+double fpFromIEEE(uint64);
+uint64 fpToIEEE(double);
+bool closeTo(float, float, float = 0.00001f);
+bool closeTo(double, double, double = 0.0000000001);
+float cos(float);
+float sin(float);
+float tan(float);
+float acos(float);
+float asin(float);
+float atan(float);
+float atan2(float, float);
+float cosh(float);
+float sinh(float);
+float tanh(float);
+float log(float);
+float log10(float);
+float pow(float, float);
+float sqrt(float);
+float ceil(float);
+float abs(float);
+float floor(float);
+float fraction(float);
+double clamp(double, double, double);
+double degToRad(double);
+double radToDeg(double);
+double lerp(double, double, double);
+bool equals(double, double, double);
+bool iszero(double, double);
+int min(int, int);
+int max(int, int);
+int clamp(int, int, int);
+float min(float, float);
+float max(float, float);
+float clamp(float, float, float);
+ProcessedShaderLayoutInfo@ buildShaderLayout(const array<Layout>@);
+ProcessedShaderLayoutInfo@ buildShaderLayout(const Span<Layout>@);
+namespace IrrAPI::Filesystem { IReadFile@ openFile(string&in); }
+namespace IrrAPI::Filesystem { IReadFile@ createMemoryBackedFile(string&in, Span<uint8>@); }
+namespace IrrAPI::Filesystem { IReadFile@ createAndOpenFile(const string&in); }
+namespace IrrAPI::Filesystem { string getWorkindDirectory(); }
+namespace IrrAPI::Filesystem { bool changeWorkingDirectoryTo(const string&in); }
+namespace IrrAPI::Filesystem { string getAbsolutePath(const string&in); }
+namespace IrrAPI::Filesystem { string getFileDir(const string&in); }
+namespace IrrAPI::Filesystem { string getFileBasename(const string&in, bool); }
+namespace IrrAPI::Filesystem { string getFileBasename(const string&in); }
+namespace IrrAPI::Filesystem { FileList@ createFileList(); }
+namespace IrrAPI::Filesystem { bool existsFile(const string&in); }
+namespace IrrAPI::Filesystem { bool createDirectory(const string&in); }
+namespace Engine::Audio { void SetListenerUp(int idx, vector3df up); }
+namespace Engine::Audio { void SetListenerPos(int idx, vector3df pos); }
+namespace Engine::Audio { void SetListenerRot(int idx, vector3df rot); }
+namespace Engine::Audio { void SetListenerVel(int idx, vector3df vel); }
+namespace Engine::Audio { void SetListenerTransform(int idx, vector3df pos, vector3df rot, vector3df vel); }
+namespace Engine::Audio { void SetListenerEnabled(int idx, bool enabled); }
+namespace Engine::Audio { bool IsListenerEnabled(int idx); }
+namespace Engine::Audio { SoundAsset GetSoundAssetFromPath(const string&in Name); }
+namespace Engine::Audio { SoundAsset CreateSoundAsset(const string&in name, int channels, int sampleRate, Span<float>@ data); }
+namespace Engine::Audio { SoundInstance2D@ PlaySound2D(SoundAsset asset); }
+namespace Engine::Audio { SoundInstance3D@ PlaySound3D(SoundAsset asset, vector3df position); }
+namespace IrrAPI::Rendering { VideoDriver@ GetVideoDriver(); }
+PhysicsWorld@ getPhysicsWorld();
+PhysicsWorld@ createPhysicsWorld(float gravity = 19.62f);
+PhysicsWorld@ createPhysicsWorld(const vector3df&in gravity);
+PhysicsSimulation@ getCurrentPhysicsSimulation();
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Trace(); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Body(PhysicsRigidBody@, const vector3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Box(const aabb3df&in, const line3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Box(const aabb3df&in, const vector3df&in, const vector3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Box(const vector3df&in, const vector3df&in, const line3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Box(const vector3df&in, const vector3df&in, const vector3df&in, const vector3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Sphere(float, const line3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Sphere(float, const vector3df&in, const vector3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Capsule(const vector3df&in, const vector3df&in, float, const line3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Capsule(const vector3df&in, const vector3df&in, float, const vector3df&in, const vector3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Cone(float, float); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Cylinder(float, float); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ ConvexHull(const array<vector3df>&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Ray(const line3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Ray(const vector3df&in, const vector3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Sweep(PhysicsRigidBody@, const vector3df&in, const vector3df&in); }
+namespace Engine::Physics::TraceBuilder { Engine::Physics::TraceBuilder@ Sweep(PhysicsRigidBody@, const line3df&in); }
+namespace InputHandler { vector2di MousePos(); }
+namespace InputHandler { vector2di MouseDelta(); }
+namespace InputHandler { bool KeyboardKeyDown(KeyCode desiredKey); }
+namespace InputHandler { bool KeyboardJustKeyPressed(KeyCode desiredKey); }
+namespace InputHandler { bool KeyboardKeyUp(KeyCode desiredKey); }
+namespace InputHandler { bool GetMouseCaptureState(); }
+namespace InputHandler { void SetMouseCaptureState(bool); }
+FlaceSerializer@ CreateFlaceSerializer(const string&in path);
+FlaceDeserializer@ CreateFlaceDeserializer(const string&in path);
+IAttributes@ CreateAttributes();
+void internal_AddAnimProxy(INativeBridge@);
+void internal_DelAnimProxy(INativeBridge@);
+IAnimator@ internal_GetAnimProxy(INativeBridge@);
+const IAnimator@ internal_GetAnimProxy(const INativeBridge@);
+void internal_SetScriptNodeType(ISceneNode@, int);
+bool internal_IsScriptNodeDebugVisible(ISceneNode@);
+void internal_AddNodeProxy(INativeBridge@);
+void internal_DelNodeProxy(INativeBridge@);
+ISceneNode@ internal_GetNodeProxy(INativeBridge@);
+const ISceneNode@ internal_GetNodeProxy(const INativeBridge@);
+ISceneNode@ internal_GetBackingNode(INativeBridge@);
+Camera@ internal_CreateCameraProxy(ICamera@);
+ISceneNode@ getRootSceneNode();
+ISceneNode@ findNodeById(int);
+ISceneNode@ findNodeByName(const string&in);
+Camera@ getActiveCamera();
+void setActiveCamera(Camera@);
+line3df getRayFromScreenCoordinates(const position2di&in);
+position2di getScreenCoordinatesFrom3DPosition(const vector3df&in, Camera@);
+ISceneNode@ getSceneNodeFromRayBB(const line3df&in, int idMask = 0, bool bNoDebugObjects = false);
+bool testAABBIntersection(const ISceneNode@, const ISceneNode@);
+vector3df WorldCollisionPoint(const line3df&in);
+ISceneNode@ PickNode(const position2di&in, bool);
+void SetAmbientLight(SColorf);
+SColorf GetAmbientLight();
+void SetFog(bool, SColor, float);
+void GetFog(bool&out, SColor&out, float&out);
+void SetActiveCamera(Camera@);
+Camera@ GetActiveCamera();
+bool TraceWorld(const vector3df&in, const vector3df&in, vector3df&out);
+namespace IrrAPI::SceneSystem { SceneManager@ GetSceneManager(); }
+vector3df GetAnimatorCameraForward(ISceneNode@);
+bool IsAnimatorCameraActive(ISceneNode@);
+void SetAnimatorCameraForward(ISceneNode@, const vector3df&in);
+void SetAnimatorCameraTarget(ISceneNode@, const vector3df&in);
+bool IsAnimatorMouseRestrained();
+vector2df GetAnimatorCursorPosition();
+vector2di GetAnimatorCursorSize();
+void CenterAnimatorCursor();
+void print(const string&in);
+void log(const string&in, const ELOG_LEVEL ll);
+void ccbSetWorkingDirectory(string);
+ISceneNode@ ccbGetSceneNodeFromName(string);
+ISceneNode@ ccbGetSceneNodeFromId(int);
+void ccbSetSceneNodeProperty(ISceneNode@, string, float, float, float);
+void ccbSetSceneNodeProperty(ISceneNode@, string, int, int, int);
+void ccbSetSceneNodeProperty(ISceneNode@, string);
+void ccbSetSceneNodeProperty(string);
+string ccbGetSceneNodePropertyString(ISceneNode@, string);
+vector3df ccbGetSceneNodePropertyVec3(ISceneNode@, string);
+int ccbGetSceneNodePropertyInt(ISceneNode@, string);
+bool ccbGetSceneNodePropertyBool(ISceneNode@, string);
+any@ ccbGetSceneNodeProperty(ISceneNode@, string);
+ISceneNode@ ccbGetRootSceneNode();
+int ccbGetSceneNodeChildCount(ISceneNode@);
+ISceneNode@ ccbGetChildSceneNode(ISceneNode@, int);
+void ccbRemoveSceneNode(ISceneNode@);
+void ccbSetSceneNodeParent(ISceneNode@ parent, ISceneNode@ child);
+bool ccbLoadTexture(string);
+int ccbGetSceneNodeMaterialCount(ISceneNode@);
+int ccbGetSceneNodeMaterialPropertyInt(ISceneNode@, int, string);
+bool ccbGetSceneNodeMaterialPropertyBool(ISceneNode@, int, string);
+string ccbGetSceneNodeMaterialPropertyString(ISceneNode@, int, string);
+vector3df ccbGetSceneNodeMaterialPropertyVec3(ISceneNode@, int, string);
+any@ ccbGetSceneNodeMaterialProperty(ISceneNode@, int, string);
+void ccbSetSceneNodeMaterialProperty(ISceneNode@, int, string, string);
+void ccbSetSceneNodeMaterialProperty(ISceneNode@, int, string, int);
+void ccbSetSceneNodeMaterialProperty(ISceneNode@, int, string, float);
+void ccbSetSceneNodeMaterialProperty(ISceneNode@, int, string, bool);
+void ccbSetSceneNodeMaterialProperty(ISceneNode@, int, string, vector3df);
+void ccbPlaySound(string name);
+void ccbStopSound(string name);
+string ccbGetSceneNodeType(ISceneNode@);
+void ccbSetSceneNodePositionWithoutCollision(ISceneNode@, float, float, float);
+void ccbSetSceneNodeAnimation(ISceneNode@, string);
+void ccbSetSceneNodeAnimationLoop(ISceneNode@, bool);
+void ccbSetSceneNodeAnimationSpeed(ISceneNode@, float);
+void ccbCleanMemory();
+void ccbSaveTexture(string, string);
+void ccbWriteFileContent(string, string);
+string ccbReadFileContent(string);
+bool ccbFileExist(string);
+void ccbFileDelete();
+bool ccbDoesLineCollideWithBoundingBoxOfSceneNode(ISceneNode@, float sX, float sY, float sZ, float eX, float eY, float eZ);
+vector3df ccbGetCollisionPointOfWorldWithLine(ISceneNode@, float sX, float sY, float sZ, float eX, float eY, float eZ);
+string ccbGetPlatform();
+void system(string);
+void system(string, bool);
+int ccbGetSceneNodeMeshBufferCount(ISceneNode@);
+void ccbRemoveMeshBuffer(ISceneNode@, int);
+void ccbAddMeshBuffer(ISceneNode@);
+int ccbGetMeshBufferVertexCount(ISceneNode@, int);
+int ccbGetMeshBufferIndexCount(ISceneNode@, int);
+void ccbAddMeshBufferIndex(ISceneNode@ node, int meshBuffer, int idx);
+void ccbAddMeshBufferVertex(vector3df);
+int ccbGetMeshBufferIndexValue(ISceneNode@ node, int meshBuffer, int indexNumber);
+void ccbSetMeshBufferIndexValue(ISceneNode@ node, int meshBuffer, int indexNumber, int value);
+vector3df ccbGetMeshBufferVertexPosition(ISceneNode@ node, int meshBuffer, int indexNumber);
+void ccbSetMeshBufferVertexPosition(ISceneNode@ node, int meshBuffer, int indexNumber, vector3df value);
+vector3df ccbGetMeshBufferVertexTextureCoord(ISceneNode@ node, int meshBuffer, int indexNumber);
+void ccbSetMeshBufferVertexTextureCoord(ISceneNode@ node, int meshBuffer, int indexNumber, vector3df value);
+vector3df ccbGetMeshBufferVertexNormal(ISceneNode@ node, int meshBuffer, int indexNumber);
+void ccbSetMeshBufferVertexNormal(ISceneNode@ node, int meshBuffer, int indexNumber, vector3df value);
+int ccbGetMeshBufferVertexColor(ISceneNode@ node, int meshBuffer, int indexNumber);
+void ccbSetMeshBufferVertexColor(ISceneNode@ node, int meshBuffer, int indexNumber, int value);
+void ccbUpdateSceneNodeBoundingBox(ISceneNode@ node);
+string ccbGetAnimatedJointName(ISceneNode@, int);
+int ccbGetAnimatedJointCount(ISceneNode@);
+void ccbSetAnimationFromSceneNode(ISceneNode@, ISceneNode@);
+int ccbGetCurrentAnimationFrame(ISceneNode@);
+int ccbGetTextureWidth(string);
+int ccbGetTextureHeight(string);
+void ccbPauseAllSounds(bool);
+void ccbSetDopplerEffectParameters(float dopplerFactor, float distanceFactor);
+void ccbSetCurrentAnimationFrame(ISceneNode@, int);
+vector3df ccbGetAnimatedJointPosition(ISceneNode@, int);
+ISceneNode@ ccbCloneSceneNode(ISceneNode@);
+void ccbSwitchToScene(string);
+int ccbGetMousePosX();
+int ccbGetMousePosY();
+int ccbGetScreenWidth();
+int ccbGetScreenHeight();
+void ccbInvokeAction(int, ISceneNode@);
+void ccbDrawColoredRectangle(int clr, int x1, int y1, int x2, int y2);
+void ccbDrawTextureRectangle(string tex, int x1, int y1, int x2, int y2);
+void ccbDrawTextureRectangleWithAlpha(string tex, int x1, int y1, int x2, int y2);
+void ccbEndProgram();
+void ccbSetCloseOnEscapePressed(bool);
+void ccbSetCursorVisible(bool);
+void ccbSetActiveCamera(ISceneNode@);
+ISceneNode@ ccbGetActiveCamera();
+vector3df ccbGet3DPosFrom2DPos(vector2di);
+vector2df ccbGet2DPosFrom3DPos(vector3df);
+void ccbSetCopperCubeVariable(string, int);
+void ccbSetCopperCubeVariable(string, float);
+funcdef void OnFrameCallback(void);
+funcdef void HTTPRequestCallback(string);
+funcdef void ShaderCallback(void);
+int ccbDoHTTPRequestImpl(string, HTTPRequestCallback@ callback);
+void ccbCancelHTTPRequest(int);
+void ccbSetShaderConstant(int, string, float, float, float, float);
+void ccbSetPhysicsVelocity(ISceneNode@, float, float, float);
+void ccbUpdatePhysicsGeometry();
+void ccbAICommand(ISceneNode@, string);
+ISceneNode@ ccbGetCurrentNode();
+void ccbSwitchToFullscreen(bool, bool, bool);
+void ccbSaveScreenshot(string);
+void ccbSwitchToCCBFile(string);
+void ccbSetMousePos(int, int);
+void ccbRenderToTexture(ISceneNode@ node, ISceneNode@ cam, int matIdx, int Xresolution, int Yresolution);
+void ccbSplitScreen(ISceneNode@ cam1, int x1, int y1, int x2, int y2, ISceneNode@ cam2, int x3, int y3, int x4, int y4);
+void ccbSetGameTimerSpeed(float);
+void ccbEmulateKey(KeyCode, bool);
+int ccbCreateMaterial(string, string, int, ShaderCallback@ callback);
+void ccbRegisterOnFrameEvent(OnFrameCallback@ callback);
+void ccbUnregisterOnFrameEvent(OnFrameCallback@ callback);
+void getAllSceneNodesWithAnimator(array<ISceneNode@>&in, uint, ISceneNode@, ISceneNode@);
+IAttributes@ getSceneAttributes();
+void addNodeToDeletionQueue(ISceneNode@);
+void setAABBVisualizerMode(bool);
+ISceneNode@ internal_GameAIRoot(ISceneNode@);
+ISceneNode@ internal_GameAINodeById(ISceneNode@, int);
+uint internal_GameAIChildCount(ISceneNode@);
+ISceneNode@ internal_GameAIChildAt(ISceneNode@, uint);
+void internal_GameAIAnimator(ISceneNode@, ?&out);
+bool internal_GameAIIsCollisionMesh(ISceneNode@);
+bool internal_GameAIWorldRayBlocked(IAnimator@, ISceneNode@, const line3df&in);
+float internal_GameAIWeaponRange(IAction@);
+uint internal_GameAISetAnimation(ISceneNode@, int, const string&in);
+bool internal_GameAIUsesPhysics();
+void internal_GameAIAddMode(IAttributes@, int);
+int internal_GameAIReadMode(IAttributes@);
+void internal_GameAIAddPath(IAttributes@, IAnimator@, int);
+int internal_GameAIReadPath(IAttributes@, IAnimator@);
+void internal_GameAIAddAnimations(IAttributes@, IAnimator@, const string&in, const string&in, const string&in, const string&in);
+string internal_GameAIReadEnum(IAttributes@, const string&in);
+void internal_AddAttributeEnum(IAttributes@, const string&in, int, const array<string>&in);
+int internal_ReadAttributeEnum(IAttributes@, const string&in, const array<string>&in);
+void internal_AddNodeNameEnum(IAttributes@, IrrAPI::SceneSystem::SceneManager@, const string&in, const string&in, int);
+void internal_GameAIAddHandler(IAttributes@, const string&in, ICCActionHandler@);
+ICCActionHandler@ internal_GameAIReadHandler(IAttributes@, const string&in, ICCActionHandler@);
+string internal_GameAITrim(const string&in);
+int internal_GameAIEditorAnimationCount(IAnimator@, ISceneNode@);
+string internal_GameAIEditorAnimationName(IAnimator@, ISceneNode@, int);
