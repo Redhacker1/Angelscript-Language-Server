@@ -1,6 +1,5 @@
 ﻿#include "analysis_json.h"
 
-#include <sstream>
 #include <utility>
 
 namespace analysis_json
@@ -43,100 +42,110 @@ bool ParseRequest(const std::string& text, AnalysisRequest& request)
 
 std::string SerializeAnalysisResult(const AnalysisResult& result)
 {
-    std::ostringstream json;
-    json << "{\"diagnostics\":[";
-    for (std::size_t index = 0; index < result.diagnostics.size(); ++index)
+    analysis_json::JsonArrayBuilder diagnostics;
+    for (const auto& diagnostic : result.diagnostics)
     {
-        if (index) json << ',';
-        const auto& diagnostic = result.diagnostics[index];
-        json << "{\"path\":\"" << analysis_json::EscapeString(diagnostic.path) << "\",\"row\":" << diagnostic.row
-             << ",\"column\":" << diagnostic.column << ",\"severity\":" << diagnostic.severity
-             << ",\"message\":\"" << analysis_json::EscapeString(diagnostic.message) << "\"}";
+        diagnostics.Raw(analysis_json::JsonObjectBuilder()
+            .String("path", diagnostic.path)
+            .Number("row", diagnostic.row)
+            .Number("column", diagnostic.column)
+            .Number("severity", diagnostic.severity)
+            .String("message", diagnostic.message)
+            .Finish());
     }
-    json << "],\"symbols\":[";
-    for (std::size_t index = 0; index < result.symbols.size(); ++index)
+
+    analysis_json::JsonArrayBuilder symbols;
+    for (const auto& symbol : result.symbols)
     {
-        if (index) json << ',';
-        const auto& symbol = result.symbols[index];
-        json << "{\"name\":\"" << analysis_json::EscapeString(symbol.name) << "\",\"kind\":\""
-             << analysis_json::EscapeString(symbol.kind) << "\",\"detail\":\""
-             << analysis_json::EscapeString(symbol.detail) << "\",\"owner\":\""
-             << analysis_json::EscapeString(symbol.owner) << "\",\"type\":\""
-             << analysis_json::EscapeString(symbol.type) << "\",\"returnType\":\""
-             << analysis_json::EscapeString(symbol.returnType) << "\",\"path\":\""
-             << analysis_json::EscapeString(symbol.path) << "\",\"row\":" << symbol.row
-             << ",\"column\":" << symbol.column << ",\"nativeApi\":" << (symbol.nativeApi ? "true" : "false")
-             << ",\"accessorProperty\":" << (symbol.accessorProperty ? "true" : "false")
-             << ",\"propertyGetter\":" << (symbol.propertyGetter ? "true" : "false")
-             << ",\"objectMember\":" << (symbol.objectMember ? "true" : "false")
-             << ",\"baseType\":\"" << analysis_json::EscapeString(symbol.baseType) << "\",\"locals\":[";
-        for (std::size_t localIndex = 0; localIndex < symbol.locals.size(); ++localIndex)
+        analysis_json::JsonArrayBuilder locals;
+        for (const auto& [name, type] : symbol.locals)
+            locals.Raw(analysis_json::JsonObjectBuilder().String("name", name).String("type", type).Finish());
+
+        analysis_json::JsonArrayBuilder parameters;
+        for (const auto& parameter : symbol.parameters)
         {
-            if (localIndex) json << ',';
-            json << "{\"name\":\"" << analysis_json::EscapeString(symbol.locals[localIndex].first)
-                 << "\",\"type\":\"" << analysis_json::EscapeString(symbol.locals[localIndex].second) << "\"}";
+            parameters.Raw(analysis_json::JsonObjectBuilder()
+                .String("type", parameter.type)
+                .String("name", parameter.name)
+                .String("defaultArgument", parameter.defaultArgument)
+                .Number("flags", parameter.flags)
+                .Finish());
         }
-        json << "],\"parameters\":[";
-        for (std::size_t parameterIndex = 0; parameterIndex < symbol.parameters.size(); ++parameterIndex)
-        {
-            if (parameterIndex) json << ',';
-            const auto& parameter = symbol.parameters[parameterIndex];
-            json << "{\"type\":\"" << analysis_json::EscapeString(parameter.type) << "\",\"name\":\""
-                 << analysis_json::EscapeString(parameter.name) << "\",\"defaultArgument\":\""
-                 << analysis_json::EscapeString(parameter.defaultArgument) << "\",\"flags\":" << parameter.flags << "}";
-        }
-        json << "]}";
+
+        symbols.Raw(analysis_json::JsonObjectBuilder()
+            .String("name", symbol.name)
+            .String("kind", symbol.kind)
+            .String("detail", symbol.detail)
+            .String("owner", symbol.owner)
+            .String("type", symbol.type)
+            .String("returnType", symbol.returnType)
+            .String("path", symbol.path)
+            .Number("row", symbol.row)
+            .Number("column", symbol.column)
+            .Boolean("nativeApi", symbol.nativeApi)
+            .Boolean("accessorProperty", symbol.accessorProperty)
+            .Boolean("propertyGetter", symbol.propertyGetter)
+            .Boolean("objectMember", symbol.objectMember)
+            .String("baseType", symbol.baseType)
+            .Raw("locals", locals.Finish())
+            .Raw("parameters", parameters.Finish())
+            .Finish());
     }
-    json << "],\"conversions\":[";
-    for (std::size_t index = 0; index < result.conversions.size(); ++index)
+
+    analysis_json::JsonArrayBuilder conversions;
+    for (const auto& conversion : result.conversions)
     {
-        if (index) json << ',';
-        const auto& conversion = result.conversions[index];
-        json << "{\"path\":\"" << analysis_json::EscapeString(conversion.path) << "\",\"offset\":"
-             << conversion.offset << ",\"sourceType\":\"" << analysis_json::EscapeString(conversion.sourceType)
-             << "\",\"targetType\":\"" << analysis_json::EscapeString(conversion.targetType) << "\"}";
+        conversions.Raw(analysis_json::JsonObjectBuilder()
+            .String("path", conversion.path)
+            .Number("offset", conversion.offset)
+            .String("sourceType", conversion.sourceType)
+            .String("targetType", conversion.targetType)
+            .Finish());
     }
-    const auto appendStrings = [&](const char* name, const std::vector<std::string>& values)
+
+    analysis_json::JsonArrayBuilder nativeApiFiles;
+    for (const auto& path : result.nativeApiFiles)
+        nativeApiFiles.String(path);
+
+    analysis_json::JsonArrayBuilder modules;
+    for (const auto& module : result.modules)
     {
-        json << "],\"" << name << "\":[";
-        for (std::size_t index = 0; index < values.size(); ++index)
-        {
-            if (index) json << ',';
-            json << '\"' << analysis_json::EscapeString(values[index]) << '\"';
-        }
-    };
-    appendStrings("nativeApiFiles", result.nativeApiFiles);
-    json << "],\"modules\":[";
-    for (std::size_t index = 0; index < result.modules.size(); ++index)
-    {
-        if (index) json << ',';
-        const auto& module = result.modules[index];
-        json << "{\"name\":\"" << analysis_json::EscapeString(module.name) << "\",\"success\":"
-             << (module.success ? "true" : "false") << ",\"diagnosticCount\":" << module.diagnosticCount
-             << ",\"sources\":[";
-        for (std::size_t sourceIndex = 0; sourceIndex < module.sources.size(); ++sourceIndex)
-        {
-            if (sourceIndex) json << ',';
-            json << '\"' << analysis_json::EscapeString(module.sources[sourceIndex]) << '\"';
-        }
-        json << "],\"diagnostics\":[";
-        for (std::size_t diagnosticIndex = 0; diagnosticIndex < module.diagnostics.size(); ++diagnosticIndex)
-        {
-            if (diagnosticIndex) json << ',';
-            json << '\"' << analysis_json::EscapeString(module.diagnostics[diagnosticIndex]) << '\"';
-        }
-        json << "]}";
+        analysis_json::JsonArrayBuilder sources;
+        for (const auto& source : module.sources)
+            sources.String(source);
+
+        analysis_json::JsonArrayBuilder moduleDiagnostics;
+        for (const auto& diagnostic : module.diagnostics)
+            moduleDiagnostics.String(diagnostic);
+
+        modules.Raw(analysis_json::JsonObjectBuilder()
+            .String("name", module.name)
+            .Boolean("success", module.success)
+            .Number("diagnosticCount", module.diagnosticCount)
+            .Raw("sources", sources.Finish())
+            .Raw("diagnostics", moduleDiagnostics.Finish())
+            .Finish());
     }
-    json << "],\"status\":\"" << analysis_json::EscapeString(result.status) << "\",\"error\":\""
-         << analysis_json::EscapeString(result.error) << "\",\"engineReady\":"
-         << (result.engineReady ? "true" : "false") << '}';
-    return json.str();
+
+    return analysis_json::JsonObjectBuilder()
+        .Raw("diagnostics", diagnostics.Finish())
+        .Raw("symbols", symbols.Finish())
+        .Raw("conversions", conversions.Finish())
+        .Raw("nativeApiFiles", nativeApiFiles.Finish())
+        .Raw("modules", modules.Finish())
+        .String("status", result.status)
+        .String("error", result.error)
+        .Boolean("engineReady", result.engineReady)
+        .Finish();
 }
 
 std::string AnalyzeAngelScriptRequest(const std::string& requestText, AnalysisEngine* scriptingEngine)
 {
     AnalysisRequest request;
     if (!analysis_json::ParseRequest(requestText, request))
-        return "{\"diagnostics\":[],\"error\":\"Invalid analysis request JSON.\"}";
+        return analysis_json::JsonObjectBuilder()
+            .Raw("diagnostics", "[]")
+            .String("error", "Invalid analysis request JSON.")
+            .Finish();
     return SerializeAnalysisResult(AnalyzeAngelScriptRequest(request, scriptingEngine));
 }

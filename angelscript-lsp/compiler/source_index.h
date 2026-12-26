@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <map>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace angelscript_lsp::source_index {
@@ -27,6 +29,7 @@ namespace angelscript_lsp::source_index {
         bool matchDelimiters = true;
         bool buildScopeFacts = true;
         bool buildIdentifierIndex = true;
+        bool utf8Positions = false;
     };
 
     struct TypeScope {
@@ -41,18 +44,21 @@ namespace angelscript_lsp::source_index {
     struct Index {
         std::string sourceText;
         std::string maskedCode;
+        bool utf8Positions = false;
         std::vector<script_tokenizer::Token> tokens;
         std::map<std::string, std::vector<std::size_t>> identifierTokens;
         std::vector<std::size_t> lineStarts;
         std::vector<std::size_t> matchingDelimiters;
-        std::vector<std::size_t> braceEndOffsets;
         std::vector<std::size_t> functionNameTokens;
         std::vector<TypeScope> typeScopes;
         source_structure::Document structure;
     };
 
     Index Build(const asIScriptEngine& engine, const std::string& source, const BuildOptions& options = {});
+    std::size_t CharacterLength(std::string_view text, bool utf8Positions);
+    std::size_t OffsetAt(std::string_view source, const Position& position, bool utf8Positions);
     Position PositionAt(const Index& index, std::size_t offset);
+    std::pair<Position, Position> PositionsAt(const Index& index, std::size_t start, std::size_t end);
     std::size_t OffsetAt(const Index& index, const Position& position);
     std::size_t LineStart(const Index& index, std::size_t line);
     std::size_t LineEnd(const Index& index, std::size_t start);

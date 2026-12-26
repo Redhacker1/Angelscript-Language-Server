@@ -3,9 +3,13 @@
 #include "analysis.h"
 #include "analysis_json.h"
 #include "jsonxx.h"
+#include "path_utils.h"
+#include "scoped_default_namespace.h"
 #include "script_tokenizer.h"
 #include "scripthelper_config.h"
+#include "string_utils.h"
 #include "compiler/analysis_ir.h"
+#include "compiler/bytecode_references.h"
 #include "compiler/conversion_classifier.h"
 #include "compiler/source_index.h"
 #include "compiler/source_structure.h"
@@ -16,7 +20,6 @@
 #include <array>
 #include <atomic>
 #include <charconv>
-#include <cctype>
 #include <cstring>
 #include <cstdint>
 #include <deque>
@@ -24,17 +27,49 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
+namespace path_utils = angelscript_lsp::path_utils;
 
 namespace
 {
+using path_utils::FromUtf8;
+using path_utils::ToUtf8;
+using angelscript_lsp::ScopedDefaultNamespace;
+using angelscript_lsp::string_utils::IsIdentifierPart;
+using angelscript_lsp::string_utils::IsIdentifierStart;
+using angelscript_lsp::string_utils::Trim;
+
+class ScopedAccessMask
+{
+public:
+    explicit ScopedAccessMask(asIScriptEngine& engine)
+        : engine_(engine), previousAccessMask_(engine_.SetDefaultAccessMask(0xFFFFFFFF))
+    {
+    }
+
+    ~ScopedAccessMask()
+    {
+        engine_.SetDefaultAccessMask(previousAccessMask_);
+    }
+
+    ScopedAccessMask(const ScopedAccessMask&) = delete;
+    ScopedAccessMask& operator=(const ScopedAccessMask&) = delete;
+
+private:
+    asIScriptEngine& engine_;
+    asDWORD previousAccessMask_;
+};
+
 struct SourceFile
 {
     fs::path path;
@@ -42,6 +77,35 @@ struct SourceFile
 };
 
 using Diagnostic = AnalysisDiagnostic;
+
+std::string DiagnosticKey(const Diagnostic& diagnostic)
+{
+    return diagnostic.path + "\n" + std::to_string(diagnostic.row) + "\n" +
+           std::to_string(diagnostic.column) + "\n" + diagnostic.message;
+}
+
+std::string FormatDiagnostic(const Diagnostic& diagnostic)
+{
+    return diagnostic.path + ":" + std::to_string(diagnostic.row) + ":" +
+           std::to_string(diagnostic.column) + ": " + diagnostic.message;
+}
+
+std::string DescribeEngineMessages(const AnalysisEngine& scriptingEngine, const std::string& fallback)
+{
+    if (scriptingEngine.messages.empty() || scriptingEngine.messages.front().message.empty())
+        return fallback;
+    return scriptingEngine.messages.front().message;
+}
+
+struct AnalysisCancelled
+{
+};
+
+void ThrowIfCancelled(const AnalysisRequest& request)
+{
+    if (request.cancelled && request.cancelled())
+        throw AnalysisCancelled{};
+}
 
 struct ConversionCaptureContext
 {
@@ -65,6 +129,13 @@ void CaptureCompilerConversion(void* userData, const asSImplicitConversionFacts&
 }
 
 using ReflectedSymbol = AnalysisSymbol;
+
+using ReferenceLocation = std::tuple<std::string, int, int, int, int>;
+
+ReferenceLocation GetReferenceLocation(const AnalysisStatementReferences& reference)
+{
+    return {reference.path, reference.row, reference.column, reference.endRow, reference.endColumn};
+}
 
 class AnalysisEngineStateGuard
 {
@@ -135,6 +206,7 @@ std::string MakeTemporaryModuleName(asIScriptEngine* engine, const char* prefix)
 struct BuildContext
 {
     AnalysisEngine* scriptingEngine = nullptr;
+    std::function<bool()> cancelled;
     struct Overlay
     {
         fs::path path;
@@ -144,40 +216,12 @@ struct BuildContext
     std::vector<Diagnostic>* diagnostics = nullptr;
 };
 
-std::string ToUtf8(const fs::path& path)
-{
-    const auto value = path.u8string();
-    return {reinterpret_cast<const char*>(value.data()), value.size()};
-}
-
-fs::path FromUtf8(const std::string& value)
-{
-    return fs::u8path(value);
-}
-
-std::string NormalizeKey(const fs::path& path)
-{
-    std::string key = ToUtf8(path.lexically_normal());
-#ifdef _WIN32
-    std::transform(key.begin(), key.end(), key.begin(), [](const unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-#endif
-    return key;
-}
-
-std::string ReadFile(const fs::path& path)
-{
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
-        return {};
-    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-}
-
 std::string ReadSource(const fs::path& path, const BuildContext& context)
 {
-    const auto it = context.overlays.find(NormalizeKey(path));
+    const auto it = context.overlays.find(path_utils::Key(path));
     if (it != context.overlays.end())
         return it->second.text;
-    return ReadFile(path);
+    return path_utils::ReadFile(path);
 }
 
 fs::path ResolveDirectory(const fs::path& root, const fs::path& relativePath)
@@ -203,16 +247,12 @@ fs::path ResolveDirectory(const fs::path& root, const fs::path& relativePath)
         }
 
         const std::string desired = component.string();
-        std::string loweredDesired = desired;
-        std::transform(loweredDesired.begin(), loweredDesired.end(), loweredDesired.begin(),
-                       [](const unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        const auto loweredDesired = angelscript_lsp::string_utils::Lowered(desired);
         bool found = false;
         fs::directory_iterator it(result, fs::directory_options::skip_permission_denied, error);
         for (const auto end = fs::directory_iterator{}; !error && it != end; it.increment(error))
         {
-            std::string candidate = it->path().filename().string();
-            std::transform(candidate.begin(), candidate.end(), candidate.begin(),
-                           [](const unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            const auto candidate = angelscript_lsp::string_utils::Lowered(it->path().filename().string());
             if (candidate == loweredDesired)
             {
                 result = it->path();
@@ -230,25 +270,13 @@ bool IsExcluded(const fs::path& path)
 {
     for (const auto& component : path)
     {
-        std::string name = component.string();
-        std::ranges::transform(name, name.begin(), [](const unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        const auto name = angelscript_lsp::string_utils::Lowered(component.string());
         if (name == "tests" || name == "test" || name == "build" || name == "out" ||
             name.rfind("cmake-build-", 0) == 0 ||
             name == "node_modules" || name == ".git")
             return true;
     }
     return false;
-}
-
-bool IsInside(const fs::path& path, const fs::path& root)
-{
-    std::string child = NormalizeKey(path);
-    std::string parent = NormalizeKey(root);
-    std::ranges::replace(child, '\\', '/');
-    std::ranges::replace(parent, '\\', '/');
-    if (!parent.empty() && parent.back() != '/')
-        parent += '/';
-    return !parent.empty() && child.starts_with(parent);
 }
 
 bool IsScript(const fs::path& path)
@@ -259,16 +287,13 @@ bool IsScript(const fs::path& path)
 bool IsNativeApiFile(const fs::path& path)
 {
     const std::string extension = path.extension().string();
-    return extension == ".predefined" || extension == ".asapi" || extension == ".asconfig" ||
-           extension == ".as" || extension == ".asc";
+    return IsScript(path) || extension == ".predefined" || extension == ".asapi" || extension == ".asconfig";
 }
 
 void AddDiscoveredFile(std::map<std::string, fs::path>& files, const fs::path& path)
 {
-    std::error_code error;
-    const auto absolute = fs::absolute(path, error).lexically_normal();
-    if (!error)
-        files.emplace(NormalizeKey(absolute), absolute);
+    if (const auto absolute = path_utils::AbsoluteKey(path))
+        files.emplace(absolute->second, absolute->first);
 }
 
 template<typename IncludeFile, typename ExcludeDirectory>
@@ -349,15 +374,6 @@ std::string StripComments(const asIScriptEngine& engine, const std::string& sour
     return result;
 }
 
-std::string Trim(const std::string &value)
-{
-    const auto first = value.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos)
-        return {};
-    const auto last = value.find_last_not_of(" \t\r\n");
-    return value.substr(first, last - first + 1);
-}
-
 std::size_t FindClosingBrace(const std::string& source, const std::size_t openingBrace)
 {
     int depth = 1;
@@ -431,19 +447,20 @@ bool NativeTemplateCallback(asITypeInfo*, bool& dontGarbageCollect)
     return true;
 }
 
-std::vector<NativeApiSource> CollectNativeApiSources(const asIScriptEngine& engine,
+std::vector<NativeApiSource> CollectNativeApiSources(AnalysisEngine& scriptingEngine,
                                                      const fs::path& root,
                                                      const std::vector<std::string>& directories,
-                                                     const BuildContext& context)
+                                                     const BuildContext& context,
+                                                     std::vector<std::pair<std::string, std::string>>& cacheKey,
+                                                     bool& cacheHit)
 {
+    const auto& engine = *scriptingEngine.engine;
     std::map<std::string, fs::path> files;
     std::vector<fs::path> configuredRoots;
     for (auto sourceRoot : ResolveSourceRoots(root, directories))
     {
-        std::error_code error;
-        const auto absoluteRoot = fs::absolute(sourceRoot, error).lexically_normal();
-        if (!error)
-            configuredRoots.push_back(absoluteRoot);
+        if (auto absoluteRoot = path_utils::TryAbsolute(sourceRoot))
+            configuredRoots.push_back(std::move(*absoluteRoot));
         CollectFilesFromRoot(files, sourceRoot, true, IsNativeApiFile,
                              [](const fs::path&) { return false; });
     }
@@ -452,19 +469,68 @@ std::vector<NativeApiSource> CollectNativeApiSources(const asIScriptEngine& engi
     {
         const bool configured = std::ranges::any_of(configuredRoots, [&](const fs::path& sourceRoot)
         {
-            return NormalizeKey(sourceRoot) == key || IsInside(overlay.path, sourceRoot);
+            return path_utils::Key(sourceRoot) == key || path_utils::IsDescendant(overlay.path, sourceRoot);
         });
         return configured && IsNativeApiFile(overlay.path);
     });
 
+    std::map<std::string, std::string> fallbackTexts;
+    cacheKey.reserve(files.size());
+    for (const auto& [key, path] : files)
+    {
+        const auto overlay = context.overlays.find(key);
+        if (overlay != context.overlays.end())
+        {
+            cacheKey.emplace_back(key, "overlay:" + overlay->second.text);
+            continue;
+        }
+
+        std::error_code sizeError;
+        std::error_code timeError;
+        const auto size = fs::file_size(path, sizeError);
+        const auto modified = fs::last_write_time(path, timeError);
+        if (!sizeError && !timeError)
+        {
+            cacheKey.emplace_back(key, "file:" + std::to_string(size) + ":" +
+                                          std::to_string(modified.time_since_epoch().count()));
+            continue;
+        }
+
+        auto sourceText = ReadSource(path, context);
+        cacheKey.emplace_back(key, "content:" + sourceText);
+        fallbackTexts.emplace(key, std::move(sourceText));
+    }
+
+    cacheHit = scriptingEngine.NativeApiCacheMatches(cacheKey);
     std::vector<NativeApiSource> result;
     result.reserve(files.size());
-    for (auto& source : MaterializeSourceFiles(files, context))
+    for (const auto& [key, path] : files)
     {
+        if (cacheHit)
+        {
+            result.push_back({{path, {}}, {}});
+            continue;
+        }
+        const auto fallback = fallbackTexts.find(key);
+        auto source = SourceFile{path, fallback == fallbackTexts.end() ? ReadSource(path, context)
+                                                                       : std::move(fallback->second)};
         result.push_back({std::move(source), {}});
         result.back().text = StripComments(engine, result.back().source.text);
     }
     return result;
+}
+
+bool LooksLikeFunction(const std::string& declaration)
+{
+    return declaration.find('(') != std::string::npos && declaration.find(')') != std::string::npos;
+}
+
+std::pair<std::string, std::string> SplitTypeAndName(const std::string& declaration)
+{
+    const auto separator = declaration.find_last_of(" \t");
+    if (separator == std::string::npos)
+        return {Trim(declaration), {}};
+    return {Trim(declaration.substr(0, separator)), Trim(declaration.substr(separator + 1))};
 }
 
 std::vector<std::string> SplitParameters(const asIScriptEngine& engine, const std::string& parameters,
@@ -472,20 +538,14 @@ std::vector<std::string> SplitParameters(const asIScriptEngine& engine, const st
 {
     std::vector<std::string> result;
     std::size_t start = 0;
-    int angleDepth = 0;
-    int parenthesesDepth = 0;
-    for (const auto& token : script_tokenizer::Tokenize(engine, parameters))
-    {
-        if (trackAngleBrackets && token.text == "<") ++angleDepth;
-        else if (trackAngleBrackets && token.text == ">") angleDepth = std::max(0, angleDepth - 1);
-        else if (token.text == "(") ++parenthesesDepth;
-        else if (token.text == ")") parenthesesDepth = std::max(0, parenthesesDepth - 1);
-        if (token.text == "," && angleDepth == 0 && parenthesesDepth == 0)
-        {
-            result.push_back(Trim(parameters.substr(start, token.start - start)));
-            start = token.end;
-        }
-    }
+    const auto tokens = script_tokenizer::Tokenize(engine, parameters);
+    script_tokenizer::TopLevelCommaOptions options;
+    options.angleBrackets = trackAngleBrackets;
+    options.clampUnmatchedClosers = true;
+    script_tokenizer::ForEachTopLevelComma(tokens, 0, tokens.size(), options, [&](const std::size_t comma) {
+        result.push_back(Trim(parameters.substr(start, tokens[comma].start - start)));
+        start = tokens[comma].end;
+    });
     result.push_back(Trim(parameters.substr(start)));
     return result;
 }
@@ -510,9 +570,8 @@ bool HasUnsupportedReferenceValue(const asIScriptEngine* engine, const std::stri
         return true;
 
     const auto prefix = Trim(declaration.substr(0, open));
-    const auto nameSeparator = prefix.find_last_of(" \t");
-    if (nameSeparator == std::string::npos ||
-        IsUnsupportedReferenceValue(engine, prefix.substr(0, nameSeparator)))
+    const auto [returnType, functionName] = SplitTypeAndName(prefix);
+    if (functionName.empty() || IsUnsupportedReferenceValue(engine, returnType))
         return true;
 
     for (auto parameter : SplitParameters(*engine, declaration.substr(open + 1, close - open - 1)))
@@ -522,8 +581,8 @@ bool HasUnsupportedReferenceValue(const asIScriptEngine* engine, const std::stri
         const auto defaultValue = parameter.find('=');
         if (defaultValue != std::string::npos)
             parameter = Trim(parameter.substr(0, defaultValue));
-        const auto nameStart = parameter.find_last_of(" \t");
-        const auto type = nameStart == std::string::npos ? parameter : parameter.substr(0, nameStart);
+        const auto [type, parameterName] = SplitTypeAndName(parameter);
+        (void)parameterName;
         if (IsUnsupportedReferenceValue(engine, type))
             return true;
     }
@@ -544,8 +603,7 @@ bool HasUnregisteredTemplateType(const asIScriptEngine* engine,
         std::size_t nameBegin = nameEnd;
         while (nameBegin > 0)
         {
-            const auto character = static_cast<unsigned char>(declaration[nameBegin - 1]);
-            if (!(std::isalnum(character) || character == '_'))
+            if (!IsIdentifierPart(declaration[nameBegin - 1]))
                 break;
             --nameBegin;
         }
@@ -565,7 +623,44 @@ bool HasUnregisteredTemplateType(const asIScriptEngine* engine,
     return false;
 }
 
-struct ParsedApiType
+struct SourceRef
+{
+    std::string sourcePath;
+    int line = 1;
+};
+
+using ApiSourceLocation = SourceRef;
+
+struct PendingApiAttributes
+{
+    bool value = false;
+    bool pod = false;
+    bool string = false;
+    bool gc = false;
+    bool noHandle = false;
+    bool scoped = false;
+    bool asHandle = false;
+    bool implicitHandle = false;
+
+    void Add(const std::string& name)
+    {
+        value = value || name == "as_value";
+        pod = pod || name == "as_pod";
+        string = string || name == "as_string";
+        gc = gc || name == "as_gc";
+        noHandle = noHandle || name == "as_nohandle";
+        scoped = scoped || name == "as_scoped";
+        asHandle = asHandle || name == "as_ashandle";
+        implicitHandle = implicitHandle || name == "as_implicit_handle";
+    }
+
+    void Reset()
+    {
+        *this = {};
+    }
+};
+
+struct ParsedApiType : SourceRef
 {
     std::string name;
     std::string templateArguments;
@@ -579,14 +674,40 @@ struct ParsedApiType
     bool isString = false;
     bool isGc = false;
     bool noHandle = false;
-    bool scoped = false;
-    bool gc = false;
-    bool templateType = false;
+    bool isScoped = false;
     bool asHandle = false;
     bool implicitHandle = false;
-    std::string sourcePath;
-    int line = 1;
 };
+
+asQWORD ObjectTypeFlags(const ParsedApiType& type, const bool isTemplate)
+{
+    asQWORD flags = 0;
+    if (type.isValue)
+    {
+        flags = asOBJ_VALUE | asOBJ_APP_CLASS | asOBJ_APP_CLASS_ALLINTS;
+        if (type.isPod)
+            flags |= asOBJ_POD;
+        if (type.asHandle)
+            flags |= asOBJ_ASHANDLE;
+    }
+    else
+    {
+        flags = asOBJ_REF;
+        if (type.isGc)
+            flags |= asOBJ_GC;
+        else if (type.noHandle)
+            flags |= asOBJ_NOHANDLE;
+        else if (type.isScoped)
+            flags |= asOBJ_SCOPED;
+        else
+            flags |= asOBJ_NOCOUNT;
+        if (type.implicitHandle)
+            flags |= asOBJ_IMPLICIT_HANDLE;
+    }
+    if (isTemplate)
+        flags |= asOBJ_TEMPLATE;
+    return flags;
+}
 
 bool IsConstructorDeclaration(const ParsedApiType& type, const std::string& declaration)
 {
@@ -622,6 +743,17 @@ struct TypeBehaviorRegistration
     int result = asSUCCESS;
     const char* failureOperation = "";
 };
+
+bool IsOkOrAlreadyRegistered(const int result, const bool allowAlreadyRegistered,
+                             AnalysisEngine& scriptingEngine)
+{
+    if (result == asALREADY_REGISTERED && allowAlreadyRegistered)
+    {
+        scriptingEngine.ClearMessages();
+        return true;
+    }
+    return result >= 0;
+}
 
 TypeBehaviorRegistration RegisterTypeBehavior(asIScriptEngine* engine,
                                                const ParsedApiType& type,
@@ -662,6 +794,41 @@ TypeBehaviorRegistration RegisterTypeBehavior(asIScriptEngine* engine,
             isTemplate ? "register template behaviour" : "register value behaviour"};
 }
 
+const char* RegisterApiTypeMethod(asIScriptEngine* engine,
+                                  AnalysisEngine& scriptingEngine,
+                                  const ParsedApiType& type,
+                                  const std::string& objectName,
+                                  const std::string& declaration,
+                                  const bool isTemplate)
+{
+    const auto behavior = RegisterTypeBehavior(engine, type, objectName, declaration, isTemplate);
+    if (behavior.handled)
+    {
+        if (!IsOkOrAlreadyRegistered(behavior.result, behavior.allowAlreadyRegistered, scriptingEngine))
+            return behavior.failureOperation;
+        return nullptr;
+    }
+
+    if (isTemplate)
+    {
+        if (HasUnregisteredTemplateType(engine, declaration, objectName))
+            return nullptr;
+    }
+    else
+    {
+        if (HasUnsupportedReferenceValue(engine, declaration))
+            return nullptr;
+        if (const auto typeInfo = engine->GetTypeInfoByName(type.name.c_str());
+            typeInfo && typeInfo->GetMethodByDecl(declaration.c_str()))
+            return nullptr;
+    }
+
+    if (engine->RegisterObjectMethod(objectName.c_str(), declaration.c_str(),
+                                     asFUNCTION(NativeApiStub), asCALL_GENERIC) < 0)
+        return isTemplate ? "register template method" : "register object method";
+    return nullptr;
+}
+
 bool HasZeroArgumentFactory(const asITypeInfo& type)
 {
     for (asUINT factoryIndex = 0; factoryIndex < type.GetFactoryCount(); ++factoryIndex)
@@ -686,12 +853,16 @@ bool HasZeroArgumentFactory(const asITypeInfo& type)
     return false;
 }
 
-struct ApiDeclaration
+struct ApiDeclaration : SourceRef
 {
+    ApiDeclaration(std::string nameSpace, std::string declaration, std::string sourcePath, const int line)
+        : SourceRef{std::move(sourcePath), line}, nameSpace(std::move(nameSpace)),
+          declaration(std::move(declaration))
+    {
+    }
+
     std::string nameSpace;
     std::string declaration;
-    std::string sourcePath;
-    int line = 1;
 };
 
 class SourceLineIndex
@@ -715,16 +886,6 @@ private:
     std::size_t textSize_;
     std::vector<std::size_t> lineStarts_;
 };
-
-bool IsIdentifierStart(const char value)
-{
-    return std::isalpha(static_cast<unsigned char>(value)) || value == '_';
-}
-
-bool IsIdentifierPart(const char value)
-{
-    return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
-}
 
 void SkipWhitespace(const std::string& text, std::size_t& position)
 {
@@ -835,10 +996,17 @@ DeclarationMaskingFacts AnalyzeDeclarations(const asIScriptEngine& engine, const
 {
     DeclarationMaskingFacts facts;
     static_cast<angelscript_lsp::source_index::Index&>(facts) = angelscript_lsp::source_index::Build(
-        engine, source, {.parserMode = angelscript_lsp::source_index::ParserMode::TokenOnly,
-                         .maskQuotedValues = false, .matchDelimiters = false, .buildScopeFacts = false,
+        engine, source, {.parserMode = angelscript_lsp::source_index::ParserMode::None,
+                         .maskQuotedValues = false, .matchDelimiters = true, .buildScopeFacts = false,
                          .buildIdentifierIndex = false});
     facts.externallyMaskedTokens.resize(facts.tokens.size());
+    for (std::size_t index = 0; index + 1 < facts.tokens.size(); ++index)
+        if (facts.tokens[index].text == "external" && facts.tokens[index + 1].text == "shared")
+        {
+            facts.structure = angelscript_lsp::source_structure::ParseTokens(
+                facts.sourceText, facts.tokens, facts.matchingDelimiters);
+            break;
+        }
     return facts;
 }
 
@@ -934,41 +1102,31 @@ std::string MaskRegisteredExternalDeclarations(const asIScriptEngine& engine, co
     return result;
 }
 
-std::string MaskRegisteredGlobalProperties(const asIScriptEngine& engine,
-                                           const std::string& source,
-                                           std::set<std::string>& seenProperties,
-                                           const DeclarationMaskingFacts& facts,
-                                           std::string result)
+struct GlobalPropertyMasker
 {
-    const auto& tokens = facts.tokens;
-    std::set<std::string> registeredProperties;
-    for (asUINT index = 0; index < engine.GetGlobalPropertyCount(); ++index)
-    {
-        const char* name = nullptr;
-        const char* nameSpace = nullptr;
-        if (engine.GetGlobalPropertyByIndex(index, &name, &nameSpace, nullptr) < 0 || !name)
-            continue;
-        const std::string propertyKey = nameSpace && *nameSpace
-                                            ? std::string(nameSpace) + "::" + name
-                                            : name;
-        registeredProperties.insert(propertyKey);
-    }
     struct Scope
     {
         bool isNamespace = false;
         std::string name;
     };
-    std::vector<Scope> namespaceScopes;
+
+    const std::vector<script_tokenizer::Token>& tokens;
+    const std::vector<bool>& externallyMaskedTokens;
+    const std::set<std::string>& registeredProperties;
+    std::set<std::string>& seenProperties;
+    std::string result;
+    std::vector<Scope> scopes;
     std::size_t statementStart = 0;
     int parentheses = 0;
     int brackets = 0;
     int initializerBraces = 0;
 
-    const auto inGlobalScope = [&]()
+    bool InGlobalScope() const
     {
-        return std::ranges::all_of(namespaceScopes, [](const Scope& scope) { return scope.isNamespace; });
-    };
-    const auto startsNamespace = [&](const std::size_t openIndex, std::string& name)
+        return std::ranges::all_of(scopes, [](const Scope& scope) { return scope.isNamespace; });
+    }
+
+    bool StartsNamespace(const std::size_t openIndex, std::string& name) const
     {
         for (auto index = openIndex; index > 0;)
         {
@@ -980,11 +1138,13 @@ std::string MaskRegisteredGlobalProperties(const asIScriptEngine& engine,
                     name += tokens[nameIndex].text;
                 return true;
             }
-            if (text == ";" || text == "{" || text == "}") return false;
+            if (text == ";" || text == "{" || text == "}")
+                return false;
         }
         return false;
-    };
-    const auto maskInitializedDeclaration = [&](const std::size_t statementEnd)
+    }
+
+    void MaskInitializedDeclaration(const std::size_t statementEnd)
     {
         std::size_t equals = statementEnd;
         int nestedParentheses = 0;
@@ -1015,11 +1175,8 @@ std::string MaskRegisteredGlobalProperties(const asIScriptEngine& engine,
         if (beforeName == "." || beforeName == "::" || beforeName == "]" || beforeName == ")")
             return;
 
-        const auto& name = tokens[nameIndex].text;
-        const auto maskStart = tokens[statementStart].start;
-        const auto maskEnd = tokens[statementEnd].end;
         std::string currentNamespace;
-        for (const auto& scope : namespaceScopes)
+        for (const auto& scope : scopes)
         {
             if (!scope.isNamespace || scope.name.empty())
                 continue;
@@ -1027,38 +1184,42 @@ std::string MaskRegisteredGlobalProperties(const asIScriptEngine& engine,
                 currentNamespace += "::";
             currentNamespace += scope.name;
         }
-        const std::string propertyKey = currentNamespace.empty() ? name : currentNamespace + "::" + name;
+        const auto& name = tokens[nameIndex].text;
+        const auto propertyKey = currentNamespace.empty() ? name : currentNamespace + "::" + name;
         if (registeredProperties.contains(propertyKey) || !seenProperties.insert(propertyKey).second)
-            MaskSourceRange(result, maskStart, maskEnd);
-    };
+            MaskSourceRange(result, tokens[statementStart].start, tokens[statementEnd].end);
+    }
 
-    for (std::size_t index = 0; index < tokens.size(); ++index)
+    bool StartsInitializer(const std::size_t openIndex) const
     {
-        if (facts.externallyMaskedTokens[index])
+        return InGlobalScope() && std::any_of(
+            tokens.begin() + static_cast<std::ptrdiff_t>(statementStart),
+            tokens.begin() + static_cast<std::ptrdiff_t>(openIndex),
+            [](const script_tokenizer::Token& token) { return token.text == "="; });
+    }
+
+    void ProcessToken(const std::size_t index)
+    {
+        if (externallyMaskedTokens[index])
         {
             statementStart = index + 1;
-            parentheses = 0;
-            brackets = 0;
-            initializerBraces = 0;
-            continue;
+            parentheses = brackets = initializerBraces = 0;
+            return;
         }
+
         const auto& text = tokens[index].text;
         if (text == "{")
         {
             if (initializerBraces > 0)
                 ++initializerBraces;
-            else if (inGlobalScope() && std::any_of(tokens.begin() + static_cast<std::ptrdiff_t>(statementStart),
-                                                    tokens.begin() + static_cast<std::ptrdiff_t>(index),
-                                                    [](const script_tokenizer::Token& token) {
-                                                        return token.text == "=";
-                                                    }))
+            else if (StartsInitializer(index))
                 initializerBraces = 1;
             else
             {
                 std::string namespaceName;
-                const bool namespaceScope = inGlobalScope() && startsNamespace(index, namespaceName);
-                namespaceScopes.push_back({namespaceScope, std::move(namespaceName)});
-                if (namespaceScope)
+                const bool isNamespace = InGlobalScope() && StartsNamespace(index, namespaceName);
+                scopes.push_back({isNamespace, std::move(namespaceName)});
+                if (isNamespace)
                     statementStart = index + 1;
             }
         }
@@ -1066,11 +1227,11 @@ std::string MaskRegisteredGlobalProperties(const asIScriptEngine& engine,
         {
             if (initializerBraces > 0)
                 --initializerBraces;
-            else if (!namespaceScopes.empty())
+            else if (!scopes.empty())
             {
-                const bool closingNamespace = namespaceScopes.back().isNamespace;
-                namespaceScopes.pop_back();
-                if (closingNamespace || inGlobalScope())
+                const bool closingNamespace = scopes.back().isNamespace;
+                scopes.pop_back();
+                if (closingNamespace || InGlobalScope())
                     statementStart = index + 1;
             }
         }
@@ -1078,34 +1239,62 @@ std::string MaskRegisteredGlobalProperties(const asIScriptEngine& engine,
         else if (text == ")" && parentheses > 0) --parentheses;
         else if (text == "[") ++brackets;
         else if (text == "]" && brackets > 0) --brackets;
-        else if (text == ";" && inGlobalScope() && parentheses == 0 && brackets == 0 && initializerBraces == 0)
+        else if (text == ";" && InGlobalScope() && parentheses == 0 && brackets == 0 && initializerBraces == 0)
         {
-            maskInitializedDeclaration(index);
+            MaskInitializedDeclaration(index);
             statementStart = index + 1;
         }
     }
-    return result;
+
+    std::string Run()
+    {
+        for (std::size_t index = 0; index < tokens.size(); ++index)
+            ProcessToken(index);
+        return std::move(result);
+    }
+};
+
+std::set<std::string> RegisteredGlobalProperties(const asIScriptEngine& engine)
+{
+    std::set<std::string> registeredProperties;
+    angelscript_lsp::reflection::ForEachGlobalProperty(&engine, [&](const char* name, const char* nameSpace, int) {
+        registeredProperties.insert(angelscript_lsp::reflection::QualifiedName(name, nameSpace));
+    });
+    return registeredProperties;
+}
+
+std::string MaskRegisteredGlobalProperties(const std::set<std::string>& registeredProperties,
+                                           std::set<std::string>& seenProperties,
+                                           const DeclarationMaskingFacts& facts,
+                                           std::string result)
+{
+    return GlobalPropertyMasker{facts.tokens, facts.externallyMaskedTokens, registeredProperties,
+                                seenProperties, std::move(result)}.Run();
 }
 
 std::string QualifiedTypeName(const ParsedApiType& type)
 {
-    return type.nameSpace.empty() ? type.name : type.nameSpace + "::" + type.name;
+    return angelscript_lsp::reflection::QualifiedName(type.name, type.nameSpace);
 }
 
 using ReflectedEnumValues = std::map<std::string, std::vector<std::pair<std::string, int>>>;
 
 ReflectedEnumValues EvaluateNativeEnums(const std::vector<ParsedApiType>& types)
 {
-    const auto engine = asCreateScriptEngine(ANGELSCRIPT_VERSION);
+    struct EngineReleaser
+    {
+        void operator()(asIScriptEngine* engine) const
+        {
+            if (engine) engine->Release();
+        }
+    };
+    std::unique_ptr<asIScriptEngine, EngineReleaser> engine(asCreateScriptEngine(ANGELSCRIPT_VERSION));
     if (!engine)
         throw std::runtime_error("Could not create AngelScript engine for native enum reflection.");
 
     const auto module = engine->GetModule("native_enum_reflection", asGM_ALWAYS_CREATE);
     if (!module)
-    {
-        engine->Release();
         throw std::runtime_error("Could not create AngelScript module for native enum reflection.");
-    }
 
     bool addedAllEnums = true;
     for (const auto& type : types)
@@ -1156,10 +1345,8 @@ ReflectedEnumValues EvaluateNativeEnums(const std::vector<ParsedApiType>& types)
                 auto* candidate = module->GetEnumByIndex(index);
                 if (!candidate)
                     continue;
-                const auto* nameSpace = candidate->GetNamespace();
-                const auto candidateName = nameSpace && *nameSpace
-                    ? std::string(nameSpace) + "::" + candidate->GetName()
-                    : candidate->GetName();
+                const auto candidateName = angelscript_lsp::reflection::QualifiedName(
+                    candidate->GetName(), candidate->GetNamespace());
                 if (candidateName == QualifiedTypeName(type))
                 {
                     enumType = candidate;
@@ -1181,7 +1368,6 @@ ReflectedEnumValues EvaluateNativeEnums(const std::vector<ParsedApiType>& types)
     }
 
     engine->DiscardModule("native_enum_reflection");
-    engine->Release();
     return values;
 }
 
@@ -1190,10 +1376,10 @@ std::string RegisterNativeApi(AnalysisEngine& scriptingEngine,
                               std::set<std::string>& nativeInterfaces)
 {
     asIScriptEngine* engine = scriptingEngine.engine;
-    const auto registrationFailure = [](const std::string& operation, const std::string& path, const int line,
+    const auto registrationFailure = [](const std::string& operation, const SourceRef& source,
                                         const std::string& declaration)
     {
-        return "Could not " + operation + " at " + path + ":" + std::to_string(line) +
+        return "Could not " + operation + " at " + source.sourcePath + ":" + std::to_string(source.line) +
                ". Declaration: " + declaration;
     };
     std::vector<ParsedApiType> types;
@@ -1205,198 +1391,239 @@ std::string RegisterNativeApi(AnalysisEngine& scriptingEngine,
     std::vector<NativeApiSource> declarationSources;
     std::string parseFailure;
 
-    for (const auto& source : sources)
+    // Stage 1: configure the engine and parse declarations before registration starts.
+    const auto parseSources = [&]() -> std::string
     {
-        if (source.source.path.extension() != ".asconfig")
+        for (const auto& source : sources)
         {
-            declarationSources.push_back(source);
-            continue;
+            if (source.source.path.extension() != ".asconfig")
+            {
+                declarationSources.push_back(source);
+                continue;
+            }
+
+            const char* currentNamespace = engine->GetDefaultNamespace();
+            ScopedDefaultNamespace namespaceGuard(*engine, currentNamespace ? currentNamespace : "");
+            ScopedAccessMask accessMask(*engine);
+            std::istringstream stream(source.text);
+            const std::string configPath = ToUtf8(source.source.path);
+            const int configureResult = ConfigEngineFromStream(engine, stream, configPath.c_str());
+            if (configureResult < 0)
+                return "Could not load AngelScript configuration at " + configPath;
         }
 
-        const char* currentNamespace = engine->GetDefaultNamespace();
-        const std::string previousNamespace = currentNamespace ? currentNamespace : "";
-        const asDWORD previousAccessMask = engine->SetDefaultAccessMask(0xFFFFFFFF);
-        engine->SetDefaultAccessMask(previousAccessMask);
-        std::istringstream stream(source.text);
-        const std::string configPath = ToUtf8(source.source.path);
-        const int configureResult = ConfigEngineFromStream(engine, stream, configPath.c_str());
-        engine->SetDefaultNamespace(previousNamespace.c_str());
-        engine->SetDefaultAccessMask(previousAccessMask);
-        if (configureResult < 0)
-            return "Could not load AngelScript configuration at " + configPath;
-    }
-
-    for (const auto& source : declarationSources)
-    {
-        const auto& text = source.text;
-        const SourceLineIndex sourceLines(text);
-        std::function<void(std::size_t, std::size_t, const std::string&)> parse;
-        parse = [&](std::size_t begin, std::size_t end, const std::string& currentNamespace)
+        for (const auto& source : declarationSources)
         {
-            std::size_t position = begin;
-            std::size_t statementStart = begin;
-            bool pendingValue = false;
-            bool pendingPod = false;
-            bool pendingString = false;
-            bool pendingGc = false;
-            bool pendingNoHandle = false;
-            while (position < end)
+            const auto& text = source.text;
+            const SourceLineIndex sourceLines(text);
+            const auto sourcePath = ToUtf8(source.source.path);
+            const auto locationAt = [&](const std::size_t offset)
             {
-                SkipWhitespace(text, position);
-                if (position >= end) break;
-                if (text[position] == '[')
-                {
-                    const auto close = FindMatchingDelimiter(text, position, '[', ']');
-                    if (close == std::string::npos || close >= end) break;
-                    const auto attribute = Trim(text.substr(position + 1, close - position - 1));
-                    const auto nameEnd = attribute.find_first_of("( \t");
-                    const auto name = attribute.substr(0, nameEnd);
-                    pendingValue = pendingValue || name == "as_value";
-                    pendingPod = pendingPod || name == "as_pod";
-                    pendingString = pendingString || name == "as_string";
-                    pendingGc = pendingGc || name == "as_gc";
-                    pendingNoHandle = pendingNoHandle || name == "as_nohandle";
-                    position = close + 1;
-                    continue;
-                }
-                const auto tokenStart = position;
-                const auto keyword = ReadIdentifier(text, position);
-                if (keyword.empty()) { ++position; continue; }
-                if (keyword == "namespace")
+                return ApiSourceLocation{sourcePath, sourceLines.Line(offset)};
+            };
+            std::function<void(std::size_t, std::size_t, const std::string&)> parse;
+            parse = [&](std::size_t begin, std::size_t end, const std::string& currentNamespace)
+            {
+                std::size_t position = begin;
+                std::size_t statementStart = begin;
+                PendingApiAttributes pending;
+                while (position < end)
                 {
                     SkipWhitespace(text, position);
-                    const auto namespaceName = ReadQualifiedName(text, position);
-                    SkipWhitespace(text, position);
+                    if (position >= end) break;
+                    if (text[position] == '[')
+                    {
+                        const auto close = FindMatchingDelimiter(text, position, '[', ']');
+                        if (close == std::string::npos || close >= end) break;
+                        const auto attribute = Trim(text.substr(position + 1, close - position - 1));
+                        const auto nameEnd = attribute.find_first_of("( \t");
+                        const auto name = attribute.substr(0, nameEnd);
+                        pending.Add(name);
+                        position = close + 1;
+                        continue;
+                    }
+                    const auto tokenStart = position;
+                    const auto keyword = ReadIdentifier(text, position);
+                    if (keyword.empty()) { ++position; continue; }
+                    if (keyword == "namespace")
+                    {
+                        SkipWhitespace(text, position);
+                        const auto namespaceName = ReadQualifiedName(text, position);
+                        SkipWhitespace(text, position);
+                        if (position < end && text[position] == '{')
+                        {
+                            const auto close = FindMatchingDelimiter(text, position, '{', '}');
+                            if (close == std::string::npos || close > end) break;
+                            const auto fullNamespace = currentNamespace.empty() ? namespaceName : currentNamespace + "::" + namespaceName;
+                            parse(position + 1, close, fullNamespace);
+                            position = close + 1;
+                            statementStart = position;
+                            pending.Reset();
+                            continue;
+                        }
+                    }
+
+                    if (keyword == "class" || keyword == "interface" || keyword == "struct" || keyword == "enum")
+                    {
+                        SkipWhitespace(text, position);
+                        const auto name = ReadIdentifier(text, position);
+                        if (name.empty()) continue;
+                        if (IsReservedTypeName(name))
+                        {
+                            const auto location = locationAt(tokenStart);
+                            parseFailure = registrationFailure("parse native API declaration", location,
+                                                                keyword + " " + name);
+                            return;
+                        }
+                        SkipWhitespace(text, position);
+                        std::string templateArguments;
+                        if (position < end && text[position] == '<')
+                        {
+                            const auto close = FindMatchingDelimiter(text, position, '<', '>');
+                            if (close == std::string::npos || close > end) break;
+                            templateArguments = text.substr(position, close - position + 1);
+                            position = close + 1;
+                        }
+                        while (position < end && text[position] != '{' && text[position] != ';') ++position;
+                        if (position >= end || text[position] == ';') { pending.Reset(); continue; }
+                        const auto close = FindMatchingDelimiter(text, position, '{', '}');
+                        if (close == std::string::npos || close > end) break;
+                        const auto location = locationAt(tokenStart);
+                        ParsedApiType type;
+                        type.name = name;
+                        type.templateArguments = templateArguments;
+                        type.nameSpace = currentNamespace;
+                        type.body = text.substr(position + 1, close - position - 1);
+                        type.isInterface = keyword == "interface";
+                        type.isEnum = keyword == "enum";
+                        type.isTemplate = !templateArguments.empty();
+                        type.isValue = pending.value;
+                        type.isPod = pending.pod;
+                        type.isString = pending.string;
+                        type.isGc = pending.gc;
+                        type.noHandle = pending.noHandle;
+                        type.isScoped = pending.scoped;
+                        type.asHandle = pending.asHandle;
+                        type.implicitHandle = pending.implicitHandle;
+                        type.sourcePath = location.sourcePath;
+                        type.line = location.line;
+                        types.push_back(std::move(type));
+                        position = close + 1;
+                        statementStart = position;
+                        pending.Reset();
+                        continue;
+                    }
+                    if (keyword == "typedef")
+                    {
+                        const auto semicolon = text.find(';', position);
+                        if (semicolon == std::string::npos || semicolon >= end) break;
+                        const auto location = locationAt(tokenStart);
+                        typedefs.push_back({currentNamespace, Trim(text.substr(statementStart, semicolon - statementStart)),
+                                            location.sourcePath, location.line});
+                        position = statementStart = semicolon + 1;
+                        pending.Reset();
+                        continue;
+                    }
+                    if (keyword == "funcdef")
+                    {
+                        const auto semicolon = text.find(';', position);
+                        if (semicolon == std::string::npos || semicolon >= end) break;
+                        const auto location = locationAt(tokenStart);
+                        funcdefs.push_back({currentNamespace, Trim(text.substr(position, semicolon - position)),
+                                            location.sourcePath, location.line});
+                        position = semicolon + 1;
+                        statementStart = position;
+                        pending.Reset();
+                        continue;
+                    }
+                    while (position < end && text[position] != ';' && text[position] != '{') ++position;
                     if (position < end && text[position] == '{')
                     {
                         const auto close = FindMatchingDelimiter(text, position, '{', '}');
                         if (close == std::string::npos || close > end) break;
-                        const auto fullNamespace = currentNamespace.empty() ? namespaceName : currentNamespace + "::" + namespaceName;
-                        parse(position + 1, close, fullNamespace);
                         position = close + 1;
                         statementStart = position;
-                        pendingValue = pendingPod = pendingString = pendingGc = pendingNoHandle = false;
+                        pending.Reset();
                         continue;
                     }
+                    if (position < end)
+                    {
+                        const auto declaration = Trim(text.substr(statementStart, position - statementStart));
+                        const auto location = locationAt(tokenStart);
+                        if (LooksLikeFunction(declaration))
+                            globalFunctions.push_back({currentNamespace, declaration, location.sourcePath, location.line});
+                        else if (!declaration.empty())
+                            globalProperties.push_back({currentNamespace, declaration, location.sourcePath, location.line});
+                        position = statementStart = position + 1;
+                        pending.Reset();
+                    }
+                    (void)tokenStart;
                 }
+            };
+            parse(0, text.size(), {});
+            if (!parseFailure.empty())
+                return parseFailure;
+        }
+        return {};
+    };
+    if (const auto sourceError = parseSources(); !sourceError.empty())
+        return sourceError;
 
-                if (keyword == "class" || keyword == "interface" || keyword == "struct" || keyword == "enum")
-                {
-                    SkipWhitespace(text, position);
-                    const auto name = ReadIdentifier(text, position);
-                    if (name.empty()) continue;
-                    if (IsReservedTypeName(name))
-                    {
-                        parseFailure = registrationFailure("parse native API declaration",
-                                                            ToUtf8(source.source.path),
-                                                            sourceLines.Line(tokenStart),
-                                                            keyword + " " + name);
-                        return;
-                    }
-                    SkipWhitespace(text, position);
-                    std::string templateArguments;
-                    if (position < end && text[position] == '<')
-                    {
-                        const auto close = FindMatchingDelimiter(text, position, '<', '>');
-                        if (close == std::string::npos || close > end) break;
-                        templateArguments = text.substr(position, close - position + 1);
-                        position = close + 1;
-                    }
-                    while (position < end && text[position] != '{' && text[position] != ';') ++position;
-                    if (position >= end || text[position] == ';') { pendingValue = pendingPod = pendingString = pendingGc = pendingNoHandle = false; continue; }
-                    const auto close = FindMatchingDelimiter(text, position, '{', '}');
-                    if (close == std::string::npos || close > end) break;
-                    types.push_back({name, templateArguments, currentNamespace,
-                                     text.substr(position + 1, close - position - 1),
-                                     keyword == "interface", keyword == "enum", !templateArguments.empty(),
-                                     pendingValue, pendingPod, pendingString, pendingGc});
-                    types.back().noHandle = pendingNoHandle;
-                    types.back().sourcePath = ToUtf8(source.source.path);
-                    types.back().line = sourceLines.Line(tokenStart);
-                    position = close + 1;
-                    statementStart = position;
-                    pendingValue = pendingPod = pendingString = pendingGc = pendingNoHandle = false;
-                    continue;
-                }
-                if (keyword == "typedef")
-                {
-                    const auto semicolon = text.find(';', position);
-                    if (semicolon == std::string::npos || semicolon >= end) break;
-                    typedefs.push_back({currentNamespace, Trim(text.substr(statementStart, semicolon - statementStart)),
-                                        ToUtf8(source.source.path), sourceLines.Line(tokenStart)});
-                    position = statementStart = semicolon + 1;
-                    pendingValue = pendingPod = pendingString = pendingGc = pendingNoHandle = false;
-                    continue;
-                }
-                if (keyword == "funcdef")
-                {
-                    const auto semicolon = text.find(';', position);
-                    if (semicolon == std::string::npos || semicolon >= end) break;
-                    funcdefs.push_back({currentNamespace, Trim(text.substr(position, semicolon - position)),
-                                        ToUtf8(source.source.path), sourceLines.Line(tokenStart)});
-                    position = semicolon + 1;
-                    statementStart = position;
-                    pendingValue = pendingPod = pendingString = pendingGc = pendingNoHandle = false;
-                    continue;
-                }
-                while (position < end && text[position] != ';' && text[position] != '{') ++position;
-                if (position < end && text[position] == '{')
-                {
-                    const auto close = FindMatchingDelimiter(text, position, '{', '}');
-                    if (close == std::string::npos || close > end) break;
-                    position = close + 1;
-                    statementStart = position;
-                    pendingValue = pendingPod = pendingString = pendingGc = pendingNoHandle = false;
-                    continue;
-                }
-                if (position < end)
-                {
-                    const auto declaration = Trim(text.substr(statementStart, position - statementStart));
-                    if (declaration.find('(') != std::string::npos && declaration.find(')') != std::string::npos)
-                        globalFunctions.push_back({currentNamespace, declaration, ToUtf8(source.source.path),
-                                                   sourceLines.Line(tokenStart)});
-                    else if (!declaration.empty())
-                        globalProperties.push_back({currentNamespace, declaration, ToUtf8(source.source.path),
-                                                     sourceLines.Line(tokenStart)});
-                    position = statementStart = position + 1;
-                    pendingValue = pendingPod = pendingString = pendingGc = pendingNoHandle = false;
-                }
-                (void)tokenStart;
-            }
-        };
-        parse(0, text.size(), {});
-        if (!parseFailure.empty())
-            return parseFailure;
-    }
+    const auto implicitHandleType = std::find_if(types.begin(), types.end(), [](const ParsedApiType& type) {
+        return type.implicitHandle;
+    });
+    if (implicitHandleType != types.end() &&
+        engine->SetEngineProperty(asEP_ALLOW_IMPLICIT_HANDLE_TYPES, 1) < 0)
+        return registrationFailure("enable implicit handle types", *implicitHandleType, implicitHandleType->name);
+
+    const auto registerGarbageCollectionBehaviours = [&](const std::string& objectName,
+                                                         const SourceRef& source) -> std::string
+    {
+        constexpr std::array gcBehaviours{
+            std::pair{asBEHAVE_ADDREF, "void f()"},
+            std::pair{asBEHAVE_RELEASE, "void f()"},
+            std::pair{asBEHAVE_GETREFCOUNT, "int f()"},
+            std::pair{asBEHAVE_SETGCFLAG, "void f()"},
+            std::pair{asBEHAVE_GETGCFLAG, "bool f()"},
+            std::pair{asBEHAVE_ENUMREFS, "void f(int &in)"},
+            std::pair{asBEHAVE_RELEASEREFS, "void f(int &in)"}};
+        for (const auto& [behaviour, declaration] : gcBehaviours)
+        {
+            if (engine->RegisterObjectBehaviour(objectName.c_str(), behaviour, declaration,
+                                                asFUNCTION(NativeApiStub), asCALL_GENERIC) < 0)
+                return registrationFailure("register GC behaviour", source, declaration);
+        }
+        return {};
+    };
 
     const auto reflectedEnumValues = EvaluateNativeEnums(types);
 
+    // Stage 2: register typedefs before type declarations that may use them.
     for (const auto& entry : typedefs)
     {
-        if (engine->SetDefaultNamespace(entry.nameSpace.c_str()) < 0)
+        ScopedDefaultNamespace namespaceGuard(*engine, entry.nameSpace);
+        if (!namespaceGuard)
             continue;
         const auto declaration = RemoveApiAttributes(entry.declaration);
         const auto typedefPrefix = declaration.find("typedef ");
         const auto aliasDeclaration = typedefPrefix == std::string::npos
             ? std::string{} : Trim(declaration.substr(typedefPrefix + 8));
-        const auto separator = aliasDeclaration.find_last_of(" \t");
-        if (separator == std::string::npos)
-            return registrationFailure("parse typedef declaration", entry.sourcePath, entry.line, declaration);
-        const auto type = Trim(aliasDeclaration.substr(0, separator));
-        const auto alias = Trim(aliasDeclaration.substr(separator + 1));
+        const auto [type, alias] = SplitTypeAndName(aliasDeclaration);
         if (type.empty() || alias.empty())
-            return registrationFailure("parse typedef declaration", entry.sourcePath, entry.line, declaration);
+            return registrationFailure("parse typedef declaration", entry, declaration);
         if (engine->GetTypeIdByDecl(alias.c_str()) < 0 &&
             engine->RegisterTypedef(alias.c_str(), type.c_str()) < 0)
-            return registrationFailure("register typedef", entry.sourcePath, entry.line, declaration);
-        engine->SetDefaultNamespace("");
+            return registrationFailure("register typedef", entry, declaration);
     }
 
+    // Stage 3: register type shells and enum/interface definitions.
     for (const auto& type : types)
     {
         if (type.isTemplate)
         {
-            if (engine->SetDefaultNamespace(type.nameSpace.c_str()) < 0) continue;
+            ScopedDefaultNamespace namespaceGuard(*engine, type.nameSpace);
+            if (!namespaceGuard)
+                continue;
             const auto templateName = type.name + type.templateArguments;
             std::string templateRegistrationName = type.name + "<";
             const auto templateParameters = type.templateArguments.substr(
@@ -1412,37 +1639,17 @@ std::string RegisterNativeApi(AnalysisEngine& scriptingEngine,
             templateRegistrationName += '>';
             if (!engine->GetTypeInfoByName(templateRegistrationName.c_str()))
             {
-                const auto flags = (type.isValue ? asOBJ_VALUE | asOBJ_APP_CLASS | asOBJ_APP_CLASS_ALLINTS :
-                                                     (asOBJ_REF | (type.noHandle ? asOBJ_NOHANDLE :
-                                                                   (type.isGc ? asOBJ_GC : asOBJ_NOCOUNT)))) |
-                                   asOBJ_TEMPLATE | (type.isPod ? asOBJ_POD : 0) |
-                                   (type.isGc ? asOBJ_GC : 0) |
-                                   (type.noHandle ? asOBJ_NOHANDLE : 0);
+                const auto flags = ObjectTypeFlags(type, true);
                 if (engine->RegisterObjectType(templateRegistrationName.c_str(), type.isValue ? 1 : 0, flags) >= 0)
                 {
                     if (engine->RegisterObjectBehaviour(templateName.c_str(), asBEHAVE_TEMPLATE_CALLBACK,
                                                         "bool f(int &in, bool &out)", asFUNCTION(NativeTemplateCallback), asCALL_CDECL) < 0)
-                        return registrationFailure("register template callback", type.sourcePath, type.line, templateName);
+                        return registrationFailure("register template callback", type, templateName);
                     if (type.isGc)
                     {
-                        constexpr std::array gcBehaviours{
-                            std::pair{asBEHAVE_ADDREF, "void f()"},
-                            std::pair{asBEHAVE_RELEASE, "void f()"},
-                            std::pair{asBEHAVE_GETREFCOUNT, "int f()"},
-                            std::pair{asBEHAVE_SETGCFLAG, "void f()"},
-                            std::pair{asBEHAVE_GETGCFLAG, "bool f()"},
-                            std::pair{asBEHAVE_ENUMREFS, "void f(int &in)"}};
-                        for (const auto& [behaviour, declaration] : gcBehaviours)
-                        {
-                            if (engine->RegisterObjectBehaviour(templateName.c_str(), behaviour, declaration,
-                                                                 asFUNCTION(NativeApiStub), asCALL_GENERIC) < 0)
-                                return registrationFailure("register template GC behaviour", type.sourcePath, type.line, declaration);
-                        }
-                        if (engine->RegisterObjectBehaviour(templateName.c_str(), asBEHAVE_RELEASEREFS,
-                                                             "void f(int &in)", asFUNCTION(NativeApiStub),
-                                                             asCALL_GENERIC) < 0)
-                            return registrationFailure("register template GC behaviour", type.sourcePath, type.line,
-                                                       "void f(int &in)");
+                        if (const auto failure = registerGarbageCollectionBehaviours(templateName, type);
+                            !failure.empty())
+                            return failure;
                     }
                     if (type.name == "array" && !type.noHandle)
                     {
@@ -1453,26 +1660,28 @@ std::string RegisterNativeApi(AnalysisEngine& scriptingEngine,
                             engine->RegisterObjectBehaviour(templateName.c_str(), asBEHAVE_LIST_FACTORY,
                                                              listFactory.c_str(), asFUNCTION(NativeApiStub),
                                                              asCALL_GENERIC) < 0)
-                            return registrationFailure("register template factory", type.sourcePath, type.line, factory);
+                            return registrationFailure("register template factory", type, factory);
                     }
                 }
             }
-            engine->SetDefaultNamespace("");
             continue;
         }
         if (type.isInterface) nativeInterfaces.insert(type.nameSpace.empty() ? type.name : type.nameSpace + "::" + type.name);
-        if (engine->SetDefaultNamespace(type.nameSpace.c_str()) < 0) continue;
-        if (engine->GetTypeInfoByName(type.name.c_str())) { engine->SetDefaultNamespace(""); continue; }
+        ScopedDefaultNamespace namespaceGuard(*engine, type.nameSpace);
+        if (!namespaceGuard)
+            continue;
+        if (engine->GetTypeInfoByName(type.name.c_str()))
+            continue;
         if (type.isEnum)
         {
             if (engine->RegisterEnum(type.name.c_str()) < 0)
-                return registrationFailure("register enum", type.sourcePath, type.line, type.name);
+                return registrationFailure("register enum", type, type.name);
             if (const auto reflectedValues = reflectedEnumValues.find(QualifiedTypeName(type)); reflectedValues != reflectedEnumValues.end())
             {
                 for (const auto& [name, value] : reflectedValues->second)
                 {
                     if (engine->RegisterEnumValue(type.name.c_str(), name.c_str(), value) < 0)
-                        return registrationFailure("register enum value", type.sourcePath, type.line, name);
+                        return registrationFailure("register enum value", type, name);
                 }
             }
             else
@@ -1497,7 +1706,7 @@ std::string RegisterNativeApi(AnalysisEngine& scriptingEngine,
                             value = nextValue;
                     }
                     if (engine->RegisterEnumValue(type.name.c_str(), name.c_str(), value) < 0)
-                        return registrationFailure("register enum value", type.sourcePath, type.line, declaration);
+                        return registrationFailure("register enum value", type, declaration);
                     nextValue = value + 1;
                 }
             }
@@ -1508,94 +1717,92 @@ std::string RegisterNativeApi(AnalysisEngine& scriptingEngine,
             {
                 for (const auto& declaration : SplitMemberDeclarations(*engine, type))
                 {
-                    if (declaration.find('(') != std::string::npos && declaration.find(')') != std::string::npos)
+                    if (LooksLikeFunction(declaration))
                     {
                         if (engine->RegisterInterfaceMethod(type.name.c_str(), declaration.c_str()) < 0)
-                            return registrationFailure("register interface method", type.sourcePath, type.line, declaration);
+                            return registrationFailure("register interface method", type, declaration);
                     }
                 }
             }
             else
-                return registrationFailure("register interface", type.sourcePath, type.line, type.name);
+                return registrationFailure("register interface", type, type.name);
         }
         else
         {
-            const auto flags = type.isValue
-                ? (asOBJ_VALUE | asOBJ_APP_CLASS | asOBJ_APP_CLASS_ALLINTS | (type.isPod ? asOBJ_POD : 0))
-                : (asOBJ_REF | (type.noHandle ? asOBJ_NOHANDLE : asOBJ_NOCOUNT));
+            const auto flags = ObjectTypeFlags(type, false);
             if (const int typeResult = engine->RegisterObjectType(type.name.c_str(), type.isValue ? 1 : 0, flags); typeResult < 0)
-                return registrationFailure("register object type", type.sourcePath, type.line, type.name);
+                return registrationFailure("register object type", type, type.name);
+            if (type.isScoped &&
+                engine->RegisterObjectBehaviour(type.name.c_str(), asBEHAVE_RELEASE, "void f()",
+                                                asFUNCTION(NativeApiStub), asCALL_GENERIC) < 0)
+                return registrationFailure("register scoped release behaviour", type, type.name);
+            if (type.isGc)
+            {
+                if (const auto failure = registerGarbageCollectionBehaviours(type.name, type);
+                    !failure.empty())
+                    return failure;
+            }
             if (!type.isValue && !type.noHandle)
                 newlyRegisteredReferenceTypes.push_back(&type);
             if (type.isValue && !type.isPod)
             {
                 if (engine->RegisterObjectBehaviour(type.name.c_str(), asBEHAVE_CONSTRUCT, "void f()",
                                                      asFUNCTION(NativeValueConstruct), asCALL_CDECL_OBJLAST) < 0)
-                    return registrationFailure("register value constructor", type.sourcePath, type.line, type.name);
+                    return registrationFailure("register value constructor", type, type.name);
                 if (engine->RegisterObjectBehaviour(type.name.c_str(), asBEHAVE_DESTRUCT, "void f()",
                                                      asFUNCTION(NativeValueDestruct), asCALL_CDECL_OBJLAST) < 0)
-                    return registrationFailure("register value destructor", type.sourcePath, type.line, type.name);
+                    return registrationFailure("register value destructor", type, type.name);
             }
             if (type.isString &&
                 engine->RegisterStringFactory(type.name.c_str(), &genericStringFactory) < 0)
-                return registrationFailure("register string factory", type.sourcePath, type.line, type.name);
+                return registrationFailure("register string factory", type, type.name);
         }
-        engine->SetDefaultNamespace("");
     }
+    // Stage 4: add template members once all template types exist.
     for (const auto& type : types)
     {
         if (!type.isTemplate)
             continue;
-        if (engine->SetDefaultNamespace(type.nameSpace.c_str()) < 0)
+        ScopedDefaultNamespace namespaceGuard(*engine, type.nameSpace);
+        if (!namespaceGuard)
             continue;
         const auto templateName = type.name + type.templateArguments;
         for (const auto& declaration : SplitMemberDeclarations(*engine, type))
         {
-            if (declaration.find('(') == std::string::npos ||
-                declaration.find(')') == std::string::npos)
+            if (!LooksLikeFunction(declaration))
                 continue;
-            const auto behavior = RegisterTypeBehavior(engine, type, templateName, declaration, true);
-            if (behavior.handled)
-            {
-                if (behavior.result < 0)
-                    return registrationFailure(behavior.failureOperation, type.sourcePath, type.line, declaration);
-            }
-            else if (!HasUnregisteredTemplateType(engine, declaration, templateName) &&
-                     engine->RegisterObjectMethod(templateName.c_str(), declaration.c_str(),
-                                                   asFUNCTION(NativeApiStub), asCALL_GENERIC) < 0)
-            {
-                return registrationFailure("register template method", type.sourcePath, type.line, declaration);
-            }
+            if (const auto* failure = RegisterApiTypeMethod(engine, scriptingEngine, type,
+                                                             templateName, declaration, true))
+                return registrationFailure(failure, type, declaration);
         }
-        engine->SetDefaultNamespace("");
     }
+    // Stage 5: register function types before object members and global callables.
     for (const auto& entry : funcdefs)
     {
         const auto& nameSpace = entry.nameSpace;
         const auto& declaration = entry.declaration;
-        if (engine->SetDefaultNamespace(nameSpace.c_str()) < 0) continue;
+        ScopedDefaultNamespace namespaceGuard(*engine, nameSpace);
+        if (!namespaceGuard)
+            continue;
         const auto open = declaration.find('(');
         const auto prefix = open == std::string::npos ? std::string{} : Trim(declaration.substr(0, open));
-        const auto separator = prefix.find_last_of(" \t");
-        const auto name = prefix.substr(separator == std::string::npos ? 0 : separator + 1);
+        const auto name = SplitTypeAndName(prefix).second;
         if (!name.empty() && declaration.find('<') == std::string::npos && declaration.find('>') == std::string::npos && !engine->GetTypeInfoByName(name.c_str()))
         {
             if (engine->RegisterFuncdef(declaration.c_str()) < 0)
-                return registrationFailure("register funcdef", entry.sourcePath, entry.line, declaration);
+                return registrationFailure("register funcdef", entry, declaration);
         }
-        engine->SetDefaultNamespace("");
     }
+    // Stage 6: attach object members, then add deferred reference factories.
     for (const auto& type : types)
     {
         if (type.isTemplate || type.isInterface || type.isEnum)
             continue;
-        if (engine->SetDefaultNamespace(type.nameSpace.c_str()) < 0)
+        ScopedDefaultNamespace namespaceGuard(*engine, type.nameSpace);
+        if (!namespaceGuard)
             continue;
         if (!engine->GetTypeInfoByName(type.name.c_str()))
-        {
-            engine->SetDefaultNamespace("");
             continue;
-        }
         if (type.isString)
         {
             const auto assignment = type.name + " &opAssign(const " + type.name + " &in)";
@@ -1603,50 +1810,33 @@ std::string RegisterNativeApi(AnalysisEngine& scriptingEngine,
             if (!typeInfo->GetMethodByDecl(assignment.c_str()) &&
                 engine->RegisterObjectMethod(type.name.c_str(), assignment.c_str(),
                                               asFUNCTION(NativeApiStub), asCALL_GENERIC) < 0)
-                return registrationFailure("register string assignment", type.sourcePath, type.line, assignment);
+                return registrationFailure("register string assignment", type, assignment);
         }
         for (const auto& declaration : SplitMemberDeclarations(*engine, type))
         {
-            if (declaration.find('(') == std::string::npos ||
-                declaration.find(')') == std::string::npos)
+            if (!LooksLikeFunction(declaration))
             {
-                const auto separator = declaration.find_last_of(" \t");
-                if (separator == std::string::npos)
+                const auto [propertyType, propertyName] = SplitTypeAndName(declaration);
+                if (propertyName.empty())
                     continue;
-                const auto propertyType = Trim(declaration.substr(0, separator));
                 if (engine->GetTypeIdByDecl(propertyType.c_str()) < 0)
                     continue;
                 const int propertyResult = engine->RegisterObjectProperty(
                     type.name.c_str(), declaration.c_str(), 0);
-                if (propertyResult == asALREADY_REGISTERED)
-                    scriptingEngine.ClearMessages();
-                else if (propertyResult < 0)
-                    return registrationFailure("register object property", type.sourcePath, type.line, declaration);
+                if (!IsOkOrAlreadyRegistered(propertyResult, true, scriptingEngine))
+                    return registrationFailure("register object property", type, declaration);
                 continue;
             }
 
-            const auto behavior = RegisterTypeBehavior(engine, type, type.name, declaration, false);
-            if (behavior.handled)
-            {
-                if (behavior.result == asALREADY_REGISTERED && behavior.allowAlreadyRegistered)
-                    scriptingEngine.ClearMessages();
-                else if (behavior.result < 0)
-                    return registrationFailure(behavior.failureOperation, type.sourcePath, type.line, declaration);
-                continue;
-            }
-            if (HasUnsupportedReferenceValue(engine, declaration))
-                continue;
-            const auto typeInfo = engine->GetTypeInfoByName(type.name.c_str());
-            if (!typeInfo->GetMethodByDecl(declaration.c_str()) &&
-                engine->RegisterObjectMethod(type.name.c_str(), declaration.c_str(),
-                                              asFUNCTION(NativeApiStub), asCALL_GENERIC) < 0)
-                return registrationFailure("register object method", type.sourcePath, type.line, declaration);
+            if (const auto* failure = RegisterApiTypeMethod(engine, scriptingEngine, type,
+                                                             type.name, declaration, false))
+                return registrationFailure(failure, type, declaration);
         }
-        engine->SetDefaultNamespace("");
     }
     for (const auto* type : newlyRegisteredReferenceTypes)
     {
-        if (engine->SetDefaultNamespace(type->nameSpace.c_str()) < 0)
+        ScopedDefaultNamespace namespaceGuard(*engine, type->nameSpace);
+        if (!namespaceGuard)
             continue;
         const auto typeInfo = engine->GetTypeInfoByName(type->name.c_str());
         if (typeInfo && !HasZeroArgumentFactory(*typeInfo))
@@ -1655,36 +1845,35 @@ std::string RegisterNativeApi(AnalysisEngine& scriptingEngine,
             if (engine->RegisterObjectBehaviour(type->name.c_str(), asBEHAVE_FACTORY,
                                                  factory.c_str(), asFUNCTION(NativeApiStub),
                                                  asCALL_GENERIC) < 0)
-                return registrationFailure("register object factory", type->sourcePath, type->line, factory);
+                return registrationFailure("register object factory", *type, factory);
         }
-        engine->SetDefaultNamespace("");
     }
+    // Stage 7: register globals last, after their types and function declarations.
     for (const auto& entry : globalProperties)
     {
         const auto& declaration = entry.declaration;
         const auto normalized = RemoveApiAttributes(declaration);
         if (normalized.empty())
             continue;
-        if (engine->SetDefaultNamespace(entry.nameSpace.c_str()) < 0)
+        ScopedDefaultNamespace namespaceGuard(*engine, entry.nameSpace);
+        if (!namespaceGuard)
             continue;
         if (engine->GetGlobalPropertyIndexByDecl(normalized.c_str()) < 0)
         {
-            const auto separator = normalized.find_last_of(" \t");
-            if (separator == std::string::npos)
-                return registrationFailure("parse global property", entry.sourcePath, entry.line, declaration);
-            const auto propertyType = Trim(normalized.substr(0, separator));
+            const auto [propertyType, propertyName] = SplitTypeAndName(normalized);
+            if (propertyName.empty())
+                return registrationFailure("parse global property", entry, declaration);
             const int typeId = engine->GetTypeIdByDecl(propertyType.c_str());
             if (typeId < 0)
-                return registrationFailure("resolve global property type", entry.sourcePath, entry.line, declaration);
+                return registrationFailure("resolve global property type", entry, declaration);
             std::size_t storageSize = sizeof(void*);
             if (const auto typeInfo = engine->GetTypeInfoById(typeId))
                 storageSize = std::max(storageSize, static_cast<std::size_t>(typeInfo->GetSize()));
             const int propertyResult = engine->RegisterGlobalProperty(
                 normalized.c_str(), scriptingEngine.AllocateNativeApiPropertyStorage(storageSize));
-            if (propertyResult < 0)
-                return registrationFailure("register global property", entry.sourcePath, entry.line, declaration);
+            if (!IsOkOrAlreadyRegistered(propertyResult, false, scriptingEngine))
+                return registrationFailure("register global property", entry, declaration);
         }
-        engine->SetDefaultNamespace("");
     }
     for (const auto& entry : globalFunctions)
     {
@@ -1692,14 +1881,15 @@ std::string RegisterNativeApi(AnalysisEngine& scriptingEngine,
         const auto& declaration = entry.declaration;
         const auto normalized = RemoveApiAttributes(declaration);
         if (normalized.empty()) continue;
-        if (engine->SetDefaultNamespace(nameSpace.c_str()) < 0) continue;
+        ScopedDefaultNamespace namespaceGuard(*engine, nameSpace);
+        if (!namespaceGuard)
+            continue;
         if (!HasUnsupportedReferenceValue(engine, normalized) &&
             !engine->GetGlobalFunctionByDecl(normalized.c_str()))
         {
             if (engine->RegisterGlobalFunction(normalized.c_str(), asFUNCTION(NativeApiStub), asCALL_GENERIC) < 0)
-                return registrationFailure("register global function", entry.sourcePath, entry.line, normalized);
+                return registrationFailure("register global function", entry, normalized);
         }
-        engine->SetDefaultNamespace("");
     }
     return {};
 }
@@ -1721,13 +1911,13 @@ std::vector<SourceFile> CollectSources(const fs::path& root,
     AddEligibleOverlays(context, unique, [&](const std::string&, const BuildContext::Overlay& overlay)
     {
         const fs::path path = overlay.path;
-        if (!excludedRoot.empty() && IsInside(path, excludedRoot))
+        if (!excludedRoot.empty() && path_utils::IsDescendant(path, excludedRoot))
             return false;
         bool insideSourceRoot = false;
         bool excluded = false;
         for (const auto& sourceRoot : sourceRoots)
         {
-            if (IsInside(path, sourceRoot))
+            if (path_utils::IsDescendant(path, sourceRoot))
             {
                 insideSourceRoot = true;
                 excluded = IsExcluded(path.lexically_relative(sourceRoot));
@@ -1752,6 +1942,7 @@ enum class SectionMaskingPolicy
 
 int AddSourceSection(CScriptBuilder& builder, const fs::path& path, const std::string& source,
                      const asIScriptEngine& engine, const SectionMaskingPolicy maskingPolicy,
+                     const std::set<std::string>* registeredProperties,
                      std::set<std::string>* seenProperties, bool* hasScriptContent = nullptr)
 {
     std::string preparedSource = source;
@@ -1759,8 +1950,8 @@ int AddSourceSection(CScriptBuilder& builder, const fs::path& path, const std::s
     {
         auto declarationFacts = AnalyzeDeclarations(engine, source);
         preparedSource = MaskRegisteredExternalDeclarations(engine, source, declarationFacts);
-        if (seenProperties)
-            preparedSource = MaskRegisteredGlobalProperties(engine, source, *seenProperties, declarationFacts,
+        if (registeredProperties && seenProperties)
+            preparedSource = MaskRegisteredGlobalProperties(*registeredProperties, *seenProperties, declarationFacts,
                                                             std::move(preparedSource));
     }
     if (hasScriptContent && std::ranges::any_of(preparedSource,
@@ -1784,18 +1975,19 @@ int ResolveInclude(const char* include, const char* from, CScriptBuilder* builde
         if (sourcePath.has_parent_path())
             includePath = sourcePath.parent_path() / includePath;
     }
+    const auto absoluteIncludePath = path_utils::AbsoluteKey(includePath);
     std::error_code error;
-    includePath = fs::absolute(includePath, error).lexically_normal();
-    if (error || (!context.overlays.contains(NormalizeKey(includePath)) &&
-        (!fs::exists(includePath, error) || !fs::is_regular_file(includePath, error))))
+    if (!absoluteIncludePath || (!context.overlays.contains(absoluteIncludePath->second) &&
+        (!fs::exists(absoluteIncludePath->first, error) || !fs::is_regular_file(absoluteIncludePath->first, error))))
     {
         if (context.diagnostics)
             context.diagnostics->push_back({from ? from : "", 1, 1, 1, std::string("Could not read included file: ") + include});
         return -1;
     }
+    includePath = absoluteIncludePath->first;
     const std::string text = ReadSource(includePath, context);
     const int result = AddSourceSection(*builder, includePath, text, *context.scriptingEngine->engine,
-                                        SectionMaskingPolicy::Preserve, nullptr);
+                                        SectionMaskingPolicy::Preserve, nullptr, nullptr);
     return result < 0 ? result : 0;
 }
 
@@ -1826,8 +2018,10 @@ ModuleBuildResult BuildModule(AnalysisEngine& scriptingEngine,
                               const std::string& moduleName,
                               const std::vector<SourceFile>& sources,
                               BuildContext& context,
+                              const std::set<std::string>& registeredProperties,
                               std::vector<Diagnostic>& diagnostics,
                               std::vector<angelscript_lsp::compiler::AnalysisIR>& analysisModules,
+                              std::vector<AnalysisStatementReferences>& references,
                               TemporaryModuleSet& temporaryModules)
 {
     ModuleBuildResult result;
@@ -1843,8 +2037,7 @@ ModuleBuildResult BuildModule(AnalysisEngine& scriptingEngine,
         for (std::size_t index = diagnosticStart; index < diagnostics.size(); ++index)
         {
             const auto& diagnostic = diagnostics[index];
-            result.status.diagnostics.push_back(diagnostic.path + ":" + std::to_string(diagnostic.row) + ":" +
-                                                std::to_string(diagnostic.column) + ": " + diagnostic.message);
+            result.status.diagnostics.push_back(FormatDiagnostic(diagnostic));
         }
         if (!result.status.success && result.status.diagnostics.empty())
             result.status.diagnostics.emplace_back("AngelScript rejected the module build without emitting a diagnostic.");
@@ -1868,11 +2061,9 @@ ModuleBuildResult BuildModule(AnalysisEngine& scriptingEngine,
     angelscript_lsp::compiler::AnalysisIR moduleIr(moduleName);
     for (const auto& source : sources)
     {
-        const std::string section = ToUtf8(source.path);
-        moduleIr.AddSource(section, source.text);
         const int addResult = AddSourceSection(builder, source.path, source.text, *scriptingEngine.engine,
                                                SectionMaskingPolicy::MaskRegisteredDeclarations,
-                                               &seenProperties, &hasScriptContent);
+                                               &registeredProperties, &seenProperties, &hasScriptContent);
         if (addResult < 0)
             sectionsAdded = false;
     }
@@ -1897,9 +2088,13 @@ ModuleBuildResult BuildModule(AnalysisEngine& scriptingEngine,
         {
             const auto fallbackPath = sources.empty() ? moduleName : ToUtf8(sources.front().path);
             if (scriptingEngine.messages.empty())
+            {
+                const auto message = DescribeEngineMessages(
+                    scriptingEngine, "AngelScript rejected the module build (return code " +
+                                        std::to_string(buildResult) + ") without emitting a message.");
                 diagnostics.push_back({fallbackPath, 1, 1, 1,
-                                       "AngelScript rejected the module build (return code " +
-                                       std::to_string(buildResult) + ") without emitting a message."});
+                                       message});
+            }
             else
             {
                 for (const auto& message : scriptingEngine.messages)
@@ -1915,7 +2110,14 @@ ModuleBuildResult BuildModule(AnalysisEngine& scriptingEngine,
     }
     asIScriptModule* module = scriptingEngine.engine->GetModule(moduleName.c_str(), asGM_ONLY_IF_EXISTS);
     if (module)
+    {
         analysisModules.push_back(std::move(moduleIr));
+        std::vector<std::pair<std::string, std::string_view>> sourceTexts;
+        sourceTexts.reserve(sources.size());
+        for (const auto& source : sources)
+            sourceTexts.emplace_back(ToUtf8(source.path), std::string_view(source.text));
+        angelscript_lsp::compiler::CollectModuleReferences(module, references, sourceTexts);
+    }
     return complete(module);
 }
 
@@ -1924,14 +2126,19 @@ using AnalysisModule = AnalysisModuleRequest;
 std::vector<AnalysisModuleResult> AnalyzeModules(
     AnalysisEngine& scriptingEngine, const fs::path& root, BuildContext& context,
     const std::vector<AnalysisModule>& modules, const std::set<std::string>& nativeInterfaces,
-    std::vector<Diagnostic>& diagnostics, std::vector<ReflectedSymbol>& symbols,
+    const std::set<std::string>& registeredProperties,
+    std::vector<Diagnostic>& diagnostics, std::vector<ReflectedSymbol>& scriptSymbols,
     std::vector<angelscript_lsp::compiler::AnalysisIR>& analysisModules,
+    std::vector<AnalysisStatementReferences>& references,
     TemporaryModuleSet& temporaryModules)
 {
     std::vector<AnalysisModuleResult> moduleStatuses;
     std::map<std::string, bool> moduleSuccess;
+    angelscript_lsp::reflection::AccessorPropertyIndex accessorPropertyIndex;
     for (const auto& module : modules)
     {
+        if (context.cancelled && context.cancelled())
+            throw AnalysisCancelled{};
         const auto failedDependency = std::ranges::find_if(module.dependencies,
                                                            [&](const std::string& dependency)
                                                            {
@@ -1951,30 +2158,33 @@ std::vector<AnalysisModuleResult> AnalyzeModules(
         }
         const std::vector<SourceFile> sources = CollectSources(root, module.paths, context, false);
         const std::string temporaryName = MakeTemporaryModuleName(scriptingEngine.engine, "LspModule_");
-        auto build = BuildModule(scriptingEngine, temporaryName, sources, context, diagnostics,
-                                 analysisModules, temporaryModules);
+        auto build = BuildModule(scriptingEngine, temporaryName, sources, context, registeredProperties, diagnostics,
+                                 analysisModules, references, temporaryModules);
         moduleSuccess[module.name] = build.module != nullptr;
         build.status.name = module.name;
         moduleStatuses.push_back(std::move(build.status));
         if (build.module)
-            angelscript_lsp::reflection::ReflectModuleSymbols(build.module, nativeInterfaces, symbols);
+            angelscript_lsp::reflection::ReflectModuleSymbols(build.module, nativeInterfaces, scriptSymbols,
+                                                               accessorPropertyIndex);
     }
 
     std::set<std::string> diagnosticPaths;
     std::set<std::string> analyzedPaths;
     for (const auto& diagnostic : diagnostics)
-        diagnosticPaths.insert(NormalizeKey(FromUtf8(diagnostic.path)));
+        diagnosticPaths.insert(path_utils::Key(FromUtf8(diagnostic.path)));
     for (const auto& status : moduleStatuses)
         for (const auto& source : status.sources)
-            analyzedPaths.insert(NormalizeKey(FromUtf8(source)));
+            analyzedPaths.insert(path_utils::Key(FromUtf8(source)));
     for (const auto& [key, overlay] : context.overlays)
     {
+        if (context.cancelled && context.cancelled())
+            throw AnalysisCancelled{};
         if (!IsScript(overlay.path) || diagnosticPaths.contains(key) || analyzedPaths.contains(key))
             continue;
         const std::vector<SourceFile> source{{overlay.path, overlay.text}};
         const std::string temporaryName = MakeTemporaryModuleName(scriptingEngine.engine, "LspOpenDocument_");
-        BuildModule(scriptingEngine, temporaryName, source, context, diagnostics, analysisModules,
-                    temporaryModules);
+        BuildModule(scriptingEngine, temporaryName, source, context, registeredProperties, diagnostics, analysisModules,
+                    references, temporaryModules);
     }
     return moduleStatuses;
 }
@@ -1997,7 +2207,7 @@ bool ReadProjectConfiguration(const std::string& projectFile,
         if (candidate.empty())
             continue;
         const fs::path path = root / FromUtf8(candidate);
-        if (const std::string text = ReadFile(path); text.empty() || !manifest.parse(text))
+        if (const std::string text = path_utils::ReadFile(path); text.empty() || !manifest.parse(text))
             continue;
         return true;
     }
@@ -2011,16 +2221,13 @@ std::vector<AnalysisModule> ReadModules(const AnalysisRequest& request,
     modules.reserve(request.modules.size());
     for (const auto& requested : request.modules)
         modules.push_back({requested.name, requested.paths, requested.dependencies});
-    if (modules.empty() && manifest.has<jsonxx::Array>("modules") &&
-        !manifest.get<jsonxx::Array>("modules").empty())
+    if (modules.empty() && manifest.has<jsonxx::Array>("modules"))
     {
         const auto& configured = manifest.get<jsonxx::Array>("modules");
         for (unsigned int index = 0; index < configured.size(); ++index)
         {
             AnalysisModule module;
-            if (!analysis_json::ReadModule(configured.get<jsonxx::Value>(index), true, module))
-                continue;
-            if (module.paths.empty())
+            if (!analysis_json::ReadModule(configured.get<jsonxx::Value>(index), true, module) || module.paths.empty())
                 continue;
             modules.push_back(std::move(module));
         }
@@ -2073,28 +2280,32 @@ std::vector<AnalysisModule> ReadModules(const AnalysisRequest& request,
     return sorted;
 }
 
-AnalysisResult Analyze(const AnalysisRequest& request, AnalysisEngine* scriptingEngine)
+struct AnalysisSetup
 {
-    if (!scriptingEngine || !scriptingEngine->engine)
-        throw std::runtime_error("The standalone AngelScript analysis engine is unavailable.");
+    fs::path root;
+    BuildContext context;
+    std::vector<std::string> apiDirectories;
+    std::vector<AnalysisModule> modules;
+};
 
+AnalysisSetup PrepareAnalysisSetup(const AnalysisRequest& request)
+{
     fs::path root = request.root.empty() ? fs::path(".") : FromUtf8(request.root);
-    std::error_code error;
-    root = fs::absolute(root, error).lexically_normal();
-    if (error)
+    if (auto absoluteRoot = path_utils::TryAbsolute(root))
+        root = std::move(*absoluteRoot);
+    else
         root = fs::current_path();
 
     BuildContext context;
+    context.cancelled = request.cancelled;
     for (const auto& document : request.openDocuments)
     {
-        const fs::path path = fs::absolute(FromUtf8(document.path), error).lexically_normal();
-        if (error)
-        {
-            error.clear();
+        const auto path = path_utils::AbsoluteKey(FromUtf8(document.path));
+        if (!path)
             continue;
-        }
-        context.overlays[NormalizeKey(path)] = {path, document.text};
+        context.overlays[path->second] = {path->first, document.text};
     }
+
     std::vector<std::string> apiDirectories = request.apiDirectoriesProvided
         ? request.apiDirectories : request.defaultApiDirectories;
     jsonxx::Object projectManifest;
@@ -2105,97 +2316,155 @@ AnalysisResult Analyze(const AnalysisRequest& request, AnalysisEngine* scripting
         apiDirectories.clear();
         ReadStringArray(projectManifest, "apiDirectories", apiDirectories);
     }
-    const std::vector<AnalysisModule> modules = ReadModules(request, projectManifest);
-    std::vector<AnalysisModuleResult> moduleStatuses;
 
-    std::vector<Diagnostic> diagnostics;
-    std::vector<ReflectedSymbol> symbols;
-    std::vector<angelscript_lsp::compiler::AnalysisIR> analysisModules;
-    context.diagnostics = &diagnostics;
-    const auto nativeApiSources = CollectNativeApiSources(*scriptingEngine->engine, root, apiDirectories, context);
-    {
-        AnalysisEngineStateGuard engineState(*scriptingEngine);
-        TemporaryModuleSet temporaryModules(scriptingEngine->engine);
-        context.scriptingEngine = scriptingEngine;
-        std::set<std::string> nativeInterfaces;
-        const auto registrationContext = RegisterNativeApi(*scriptingEngine, nativeApiSources, nativeInterfaces);
-        if (!registrationContext.empty() || !scriptingEngine->messages.empty())
-        {
-            const std::string detail = scriptingEngine->messages.empty()
-                ? "AngelScript rejected the registration operation without emitting a message."
-                : (scriptingEngine->messages.front().message.empty()
-                    ? "AngelScript rejected a native API declaration."
-                    : scriptingEngine->messages.front().message);
-            std::ostringstream error;
-            error << "Native API registration failed while registering " << nativeApiSources.size()
-                  << " configured API file(s).";
-            if (registrationContext.empty() && !nativeApiSources.empty())
-                error << " First file: " << ToUtf8(nativeApiSources.front().source.path) << ".";
-            if (!registrationContext.empty())
-                error << ' ' << registrationContext << '.';
-            error << " AngelScript reported: " << detail;
-            AnalysisResult result;
-            result.status = "error";
-            result.error = error.str();
-            return result;
-        }
-        // API declarations are also consumed by the worker's reflection/indexing
-        // path. AngelScript can reject valid SDK declarations when their native
-        // value/reference registration details are unavailable to the standalone
-        // worker; those registration diagnostics must not be reported as script
-        // errors for the user's workspace.
-        scriptingEngine->messages.clear();
-        AddDiagnostics(*scriptingEngine, diagnostics);
-        angelscript_lsp::reflection::ReflectEngineSymbols(scriptingEngine->engine, nativeInterfaces, symbols);
-        for (auto& symbol : symbols)
-            symbol.nativeApi = true;
-        moduleStatuses = AnalyzeModules(*scriptingEngine, root, context, modules, nativeInterfaces, diagnostics,
-                                        symbols, analysisModules, temporaryModules);
-    }
+    return {std::move(root), std::move(context), std::move(apiDirectories), ReadModules(request, projectManifest)};
+}
 
-    angelscript_lsp::reflection::SortAndUniqueSymbols(symbols);
+AnalysisResult AssembleAnalysisResult(const std::vector<Diagnostic>& diagnostics,
+                                      std::vector<ReflectedSymbol> nativeSymbols,
+                                      std::vector<ReflectedSymbol> scriptSymbols,
+                                      const std::vector<angelscript_lsp::compiler::AnalysisIR>& analysisModules,
+                                      std::vector<AnalysisStatementReferences> references,
+                                      const std::vector<NativeApiSource>& nativeApiSources,
+                                      std::vector<AnalysisModuleResult> moduleStatuses)
+{
+    auto symbols = angelscript_lsp::reflection::MergeSortedUniqueSymbols(
+        std::move(nativeSymbols), std::move(scriptSymbols));
 
     AnalysisResult result;
     std::set<std::string> seen;
     for (const auto& diagnostic : diagnostics)
     {
-        const std::string key = diagnostic.path + "\n" + std::to_string(diagnostic.row) + "\n" + std::to_string(diagnostic.column) + "\n" + diagnostic.message;
-        if (!seen.insert(key).second)
+        if (!seen.insert(DiagnosticKey(diagnostic)).second)
             continue;
         result.diagnostics.push_back({diagnostic.path, diagnostic.row, diagnostic.column,
                                       diagnostic.severity, diagnostic.message});
     }
     result.symbols = std::move(symbols);
-    for (const auto& moduleIr : analysisModules)
+
+    std::map<ReferenceLocation, AnalysisStatementReferences> uniqueReferences;
+    for (auto& reference : references)
     {
+        const auto key = GetReferenceLocation(reference);
+        auto [entry, inserted] = uniqueReferences.try_emplace(key, std::move(reference));
+        if (inserted)
+            continue;
+        for (auto& target : reference.targets)
+            if (std::ranges::none_of(entry->second.targets, [&](const AnalysisReferenceTarget& existing)
+            {
+                return std::tie(existing.kind, existing.name, existing.owner, existing.detail, existing.path,
+                                existing.row, existing.column) ==
+                       std::tie(target.kind, target.name, target.owner, target.detail, target.path,
+                                target.row, target.column);
+            }))
+                entry->second.targets.push_back(std::move(target));
+    }
+    for (auto& entry : uniqueReferences)
+        result.references.push_back(std::move(entry.second));
+
+    for (const auto& moduleIr : analysisModules)
         for (const auto& operation : moduleIr.Operations())
-        {
             if (operation.kind == angelscript_lsp::compiler::OperationKind::ImplicitConversion)
                 result.conversions.push_back({operation.sourcePath, operation.byteOffset,
                                               operation.sourceType, operation.targetType});
-        }
-    }
     for (const auto& source : nativeApiSources)
         result.nativeApiFiles.push_back(ToUtf8(source.source.path));
+
     const bool modulesSucceeded = std::ranges::all_of(moduleStatuses,
                                                       [](const AnalysisModuleResult& module) { return module.success; });
     result.status = modulesSucceeded ? "ok" : "error";
     result.engineReady = true;
-    if (!modulesSucceeded)
+    for (const auto& module : moduleStatuses)
     {
-        for (const auto& module : moduleStatuses)
-        {
-            if (module.success)
-                continue;
-            if (!result.error.empty())
-                result.error += ' ';
-            result.error += "Module '" + module.name + "' failed.";
-            for (const auto& diagnostic : module.diagnostics)
-                result.error += " " + diagnostic;
-        }
+        if (module.success)
+            continue;
+        if (!result.error.empty())
+            result.error += ' ';
+        result.error += "Module '" + module.name + "' failed.";
+        if (module.diagnosticCount == 0)
+            for (const auto& reason : module.diagnostics)
+                result.error += " " + reason;
     }
     result.modules = std::move(moduleStatuses);
     return result;
+}
+
+AnalysisResult Analyze(const AnalysisRequest& request, AnalysisEngine* scriptingEngine)
+{
+    if (!scriptingEngine || !scriptingEngine->engine)
+        throw std::runtime_error("The standalone AngelScript analysis engine is unavailable.");
+    ThrowIfCancelled(request);
+
+    auto [root, context, apiDirectories, modules] = PrepareAnalysisSetup(request);
+    std::vector<AnalysisModuleResult> moduleStatuses;
+
+    std::vector<Diagnostic> diagnostics;
+    std::vector<ReflectedSymbol> nativeSymbols;
+    std::vector<ReflectedSymbol> scriptSymbols;
+    std::vector<angelscript_lsp::compiler::AnalysisIR> analysisModules;
+    std::vector<AnalysisStatementReferences> references;
+    context.diagnostics = &diagnostics;
+    std::vector<std::pair<std::string, std::string>> nativeApiKey;
+    bool nativeApiCacheHit = false;
+    const auto nativeApiSources = CollectNativeApiSources(*scriptingEngine, root, apiDirectories, context,
+                                                          nativeApiKey, nativeApiCacheHit);
+    ThrowIfCancelled(request);
+    if (!nativeApiCacheHit && scriptingEngine->HasNativeApiRegistrationStarted())
+        scriptingEngine->Reset();
+    {
+        AnalysisEngineStateGuard engineState(*scriptingEngine);
+        TemporaryModuleSet temporaryModules(scriptingEngine->engine);
+        context.scriptingEngine = scriptingEngine;
+        std::set<std::string> nativeInterfaces;
+        if (nativeApiCacheHit)
+        {
+            nativeInterfaces = scriptingEngine->CachedNativeInterfaces();
+            nativeSymbols = scriptingEngine->CachedNativeSymbols();
+        }
+        else
+        {
+            ThrowIfCancelled(request);
+            scriptingEngine->MarkNativeApiRegistrationStarted();
+            const auto registrationContext = RegisterNativeApi(*scriptingEngine, nativeApiSources, nativeInterfaces);
+            if (!registrationContext.empty() || !scriptingEngine->messages.empty())
+            {
+                const std::string detail = DescribeEngineMessages(
+                    *scriptingEngine, scriptingEngine->messages.empty()
+                                          ? "AngelScript rejected the registration operation without emitting a message."
+                                          : "AngelScript rejected a native API declaration.");
+                std::ostringstream error;
+                error << "Native API registration failed while registering " << nativeApiSources.size()
+                      << " configured API file(s).";
+                if (registrationContext.empty() && !nativeApiSources.empty())
+                    error << " First file: " << ToUtf8(nativeApiSources.front().source.path) << ".";
+                if (!registrationContext.empty())
+                    error << ' ' << registrationContext << '.';
+                error << " AngelScript reported: " << detail;
+                AnalysisResult result;
+                result.status = "error";
+                result.error = error.str();
+                return result;
+            }
+            // API declarations are also consumed by the worker's reflection/indexing
+            // path. AngelScript can reject valid SDK declarations when their native
+            // value/reference registration details are unavailable to the standalone
+            // worker; those registration diagnostics must not be reported as script
+            // errors for the user's workspace.
+            scriptingEngine->messages.clear();
+            angelscript_lsp::reflection::ReflectEngineSymbols(scriptingEngine->engine, nativeInterfaces, nativeSymbols);
+            for (auto& symbol : nativeSymbols)
+                symbol.nativeApi = true;
+            angelscript_lsp::reflection::SortAndUniqueSymbols(nativeSymbols);
+            scriptingEngine->CacheNativeApi(nativeApiKey, nativeInterfaces, nativeSymbols);
+        }
+        const auto registeredProperties = RegisteredGlobalProperties(*scriptingEngine->engine);
+        moduleStatuses = AnalyzeModules(*scriptingEngine, root, context, modules, nativeInterfaces,
+                                        registeredProperties, diagnostics, scriptSymbols, analysisModules,
+                                        references, temporaryModules);
+    }
+
+    return AssembleAnalysisResult(diagnostics, std::move(nativeSymbols), std::move(scriptSymbols), analysisModules,
+                                  std::move(references), nativeApiSources, std::move(moduleStatuses));
 }
 }
 
@@ -2205,6 +2474,14 @@ AnalysisResult AnalyzeAngelScriptRequest(const AnalysisRequest& request,
     try
     {
         return Analyze(request, scriptingEngine);
+    }
+    catch (const AnalysisCancelled&)
+    {
+        AnalysisResult result;
+        result.status = "cancelled";
+        result.error = "Analysis cancelled.";
+        result.engineReady = scriptingEngine && scriptingEngine->engine;
+        return result;
     }
     catch (const std::exception& exception)
     {

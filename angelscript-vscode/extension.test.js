@@ -44,6 +44,14 @@ test('package exposes graphical workspace configuration commands and settings', 
     properties['coppercubeAngelScript.enableDiagnostics'].order,
     properties['coppercubeAngelScript.maxCompletionItems'].order
   ], [1, 2, 3, 4, 5]);
+  for (const name of ['apiDirectories', 'modules', 'analyzeOnChange', 'enableDiagnostics', 'maxCompletionItems']) {
+    const neutral = properties[`angelscript.${name}`];
+    const legacy = properties[`coppercubeAngelScript.${name}`];
+    assert.ok(neutral, `missing neutral setting ${name}`);
+    for (const key of ['type', 'items', 'default', 'minimum', 'maximum']) {
+      assert.deepEqual(neutral[key], legacy[key], `${name} ${key}`);
+    }
+  }
 });
 
 test('sample workspace settings preserve a configured module dependency graph', () => {
@@ -63,6 +71,15 @@ test('TextMate grammar recognizes using as a keyword without matching identifier
   assert.match(usingRule.name, /^keyword\./);
   const expression = new RegExp(usingRule.match, 'g');
   assert.deepEqual([...('using namespace Engine::Physics; usingValue; reusing;').matchAll(expression)].map(match => match[0]), ['using']);
+});
+
+test('TextMate grammar recognizes this as a keyword without matching identifiers', () => {
+  const grammar = JSON.parse(fs.readFileSync(path.join(__dirname, 'syntaxes', 'angelscript.tmLanguage.json'), 'utf8'));
+  const keyword = grammar.repository.keywords.patterns.find(rule => new RegExp(rule.match).test('this'));
+  assert.ok(keyword, 'this must have a keyword scope');
+  assert.match(keyword.name, /^keyword\./);
+  const expression = new RegExp(keyword.match, 'g');
+  assert.deepEqual([...('this thisValue').matchAll(expression)].map(match => match[0]), ['this']);
 });
 
 test('TextMate grammar scopes every qualified namespace-import segment as a namespace', () => {
@@ -261,11 +278,15 @@ test('missing worker error lists supported locations and recovery options', () =
 });
 
 test('extension launches the bundled native worker over stdio and forwards workspace settings', async () => {
-  let settings = {};
+  let settings = { apiDirectories: [], modules: [] };
+  let neutralSettings = {};
+  let globalSettings = {};
+  let neutralGlobalSettings = {};
   let onChange;
   let instance;
   const commands = new Map();
   const updates = [];
+  const apiWatchers = [];
   const quickPickResponses = [];
   const openDialogResponses = [];
   const inputBoxResponses = [];
@@ -274,16 +295,19 @@ test('extension launches the bundled native worker over stdio and forwards works
   const vscode = {
     workspace: {
       workspaceFolders: [{ uri: { fsPath: 'C:\\workspace' } }],
-      getConfiguration: () => ({ get: (name, fallback) => settings[name] ?? fallback }),
       createFileSystemWatcher: pattern => {
         if (pattern === '**/*.{as,asc,asapi,predefined,asworkspace,asproject}')
           return watcher;
-        return {
-          dispose() {},
+        const apiWatcher = {
+          pattern,
+          disposed: false,
+          dispose() { this.disposed = true; },
           onDidCreate() {},
           onDidChange() {},
           onDidDelete() {}
         };
+        apiWatchers.push(apiWatcher);
+        return apiWatcher;
       },
       onDidChangeConfiguration: callback => { onChange = callback; return { dispose() {} }; }
     },
@@ -303,11 +327,15 @@ test('extension launches the bundled native worker over stdio and forwards works
     },
     ConfigurationTarget: { Workspace: 'workspace' }
   };
-  vscode.workspace.getConfiguration = () => ({
-    get: (name, fallback) => settings[name] ?? fallback,
+  vscode.workspace.getConfiguration = section => ({
+    get: (name, fallback) => (section === 'angelscript' ? neutralSettings[name] : settings[name]) ?? fallback,
+    inspect: name => ({
+      workspaceValue: (section === 'angelscript' ? neutralSettings : settings)[name],
+      globalValue: (section === 'angelscript' ? neutralGlobalSettings : globalSettings)[name]
+    }),
     update: async (name, value, target) => {
       updates.push({ name, value, target });
-      settings[name] = value;
+      (section === 'angelscript' ? neutralSettings : settings)[name] = value;
     }
   });
   class LanguageClient {
@@ -441,9 +469,10 @@ test('extension launches the bundled native worker over stdio and forwards works
 
   settings = {
     apiDirectories: ['api_native', 'plugins/api.predefined'],
-    modules: [{ name: 'game', path: 'scripting/game' }]
+    modules: [{ name: 'game', path: 'scripting/game' }],
+    maxCompletionItems: 444
   };
-  onChange({ affectsConfiguration: () => true });
+  onChange({ affectsConfiguration: section => section === 'coppercubeAngelScript' });
   assert.equal(instance.notifications[0].method, 'workspace/didChangeConfiguration');
   assert.deepEqual(instance.notifications[0].params.settings.coppercubeAngelScript, {
     apiDirectories: ['api_native', 'plugins/api.predefined'],
@@ -451,7 +480,74 @@ test('extension launches the bundled native worker over stdio and forwards works
     modules: [{ name: 'game', path: 'scripting/game' }],
     analyzeOnChange: true,
     enableDiagnostics: true,
-    maxCompletionItems: 500
+    maxCompletionItems: 444
+  });
+
+  neutralGlobalSettings = { apiDirectories: ['global-neutral'], enableDiagnostics: false, maxCompletionItems: 123 };
+  globalSettings = { analyzeOnChange: false, maxCompletionItems: 234 };
+  neutralSettings = { modules: [], maxCompletionItems: 321 };
+  const previousWatchers = apiWatchers.slice();
+  onChange({ affectsConfiguration: section => section === 'angelscript' });
+  assert.deepEqual(instance.notifications.at(-1).params.settings.coppercubeAngelScript, {
+    apiDirectories: ['api_native', 'plugins/api.predefined'],
+    defaultApiDirectories: [],
+    modules: [],
+    analyzeOnChange: false,
+    enableDiagnostics: false,
+    maxCompletionItems: 321
+  });
+  assert.ok(previousWatchers.every(item => item.disposed));
+  assert.ok(apiWatchers.some(item => !item.disposed && item.pattern.includes('api_native')));
+
+  settings = { apiDirectories: ['legacy-api'], modules: [{ name: 'legacy', path: 'old' }], enableDiagnostics: true };
+  neutralSettings = { apiDirectories: [], modules: [{ name: 'neutral', path: 'src' }], enableDiagnostics: false };
+  onChange({ affectsConfiguration: section => section === 'angelscript' });
+  assert.deepEqual(instance.notifications.at(-1).params.settings.coppercubeAngelScript, {
+    apiDirectories: [],
+    defaultApiDirectories: fs.existsSync(path.join(__dirname, 'api', 'as.predefined'))
+      ? [path.join(__dirname, 'api', 'as.predefined')] : [],
+    modules: [{ name: 'neutral', path: 'src' }],
+    analyzeOnChange: false,
+    enableDiagnostics: false,
+    maxCompletionItems: 123
+  });
+  const notificationCount = instance.notifications.length;
+  onChange({ affectsConfiguration: () => false });
+  assert.equal(instance.notifications.length, notificationCount);
+
+  quickPickResponses.push(items => {
+    assert.ok(!items.some(item => item.label === 'Remove legacy-api'));
+    return { value: 'save' };
+  });
+  await commands.get('coppercubeAngelScript.configureApiDirectories')();
+  assert.deepEqual(neutralSettings.apiDirectories, []);
+  assert.deepEqual(settings.apiDirectories, ['legacy-api']);
+
+  quickPickResponses.push(items => {
+    assert.ok(items.some(item => item.label === 'Edit neutral'));
+    return { value: 'save' };
+  });
+  await commands.get('coppercubeAngelScript.configureModules')();
+  assert.deepEqual(neutralSettings.modules, [{ name: 'neutral', path: 'src' }]);
+  assert.deepEqual(settings.modules, [{ name: 'legacy', path: 'old' }]);
+
+  settings = {};
+  neutralSettings = {};
+  quickPickResponses.push({ value: 'save' });
+  await commands.get('coppercubeAngelScript.configureApiDirectories')();
+  assert.deepEqual(neutralSettings.apiDirectories, ['global-neutral']);
+  assert.equal(settings.apiDirectories, undefined);
+  await extension.deactivate();
+
+  neutralSettings = { apiDirectories: ['startup-api'], analyzeOnChange: false };
+  await extension.activate({ extensionPath: __dirname, subscriptions: [] });
+  assert.deepEqual(instance.clientOptions.initializationOptions.coppercubeAngelScript, {
+    apiDirectories: ['startup-api'],
+    defaultApiDirectories: [],
+    modules: [],
+    analyzeOnChange: false,
+    enableDiagnostics: false,
+    maxCompletionItems: 123
   });
   await extension.deactivate();
 });
@@ -544,7 +640,7 @@ test('packaged native worker is bundled and starts the C++ LSP over stdio', {
       if (message.id !== undefined) responses.set(message.id, message);
       offset = bodyStart + length;
     }
-    assert.equal(responses.get(1).result.serverInfo.name, 'CopperCube AngelScript LSP Worker');
+    assert.equal(responses.get(1).result.serverInfo.name, 'AngelScript Language Server');
     assert.deepEqual(responses.get(2).result.map(hint => hint.label), [': int', ': HintThing@', ': bool']);
     assert.equal(responses.get(3).result, null);
     const protocolText = output.toString('utf8');

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -29,6 +31,7 @@ struct AnalysisRequest
     std::vector<std::string> defaultApiDirectories;
     std::vector<AnalysisModuleRequest> modules;
     std::vector<AnalysisOpenDocument> openDocuments;
+    std::function<bool()> cancelled;
 };
 
 struct AnalysisParameter
@@ -59,6 +62,14 @@ struct AnalysisSymbol
     std::string baseType;
 };
 
+namespace angelscript_lsp::analysis_symbol
+{
+    inline bool IsCallableKind(const std::string_view kind)
+    {
+        return kind == "function" || kind == "method";
+    }
+}
+
 struct AnalysisDiagnostic
 {
     std::string path;
@@ -76,6 +87,31 @@ struct AnalysisConversion
     std::string targetType;
 };
 
+struct AnalysisReferenceTarget
+{
+    std::string kind;
+    std::string name;
+    std::string owner;
+    std::string detail;
+    std::string path;
+    int row = 0;
+    int column = 0;
+    int paramCount = 0;
+    int requiredParams = 0;
+    bool nativeApi = false;
+    std::string pathKey;
+};
+
+struct AnalysisStatementReferences
+{
+    std::string path;
+    int row = 0;
+    int column = 0;
+    int endRow = 0;
+    int endColumn = 0;
+    std::vector<AnalysisReferenceTarget> targets;
+};
+
 struct AnalysisModuleResult
 {
     std::string name;
@@ -90,6 +126,7 @@ struct AnalysisResult
     std::vector<AnalysisDiagnostic> diagnostics;
     std::vector<AnalysisSymbol> symbols;
     std::vector<AnalysisConversion> conversions;
+    std::vector<AnalysisStatementReferences> references;
     std::vector<std::string> nativeApiFiles;
     std::vector<AnalysisModuleResult> modules;
     std::string status;

@@ -7,6 +7,9 @@ class string{
 }
 interface IEmptyBridge{
 }
+[as_value]
+[as_template]
+[as_ashandle]
 class weakref<T>{
 	~weakref();
 	weakref(int&in);
@@ -19,6 +22,9 @@ class weakref<T>{
 	weakref<T>& opHndlAssign(T@);
 	bool opEquals(const T@) const;
 }
+[as_value]
+[as_template]
+[as_ashandle]
 class const_weakref<T>{
 	~const_weakref();
 	const_weakref(int&in);

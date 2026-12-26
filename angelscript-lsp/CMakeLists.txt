@@ -19,15 +19,30 @@ option(ANGELSCRIPT_LSP_ENABLE_PARSER_ADAPTER
 
 add_library(AngelscriptLspCore STATIC
     worker.cpp
+    path_utils.cpp
+    lsp_document_store.cpp
+    lsp_symbol_index.cpp
+    lsp_protocol.cpp
     analysis_engine.cpp
     analysis_json.cpp
     compiler/analysis_ir.cpp
     compiler/conversion_classifier.cpp
+    compiler/bytecode_references.cpp
     compiler/parser_adapter.cpp
+    compiler/lexical_symbols.cpp
     reflection_symbols.cpp
     compiler/source_index.cpp
     compiler/source_structure.cpp
+    features/document_symbols.cpp
+    features/document_links.cpp
+    features/text_document.cpp
+    features/semantic_tokens.cpp
+    features/folding_ranges.cpp
+    features/signature_help.cpp
+    features/selection_ranges.cpp
     lsp_server.cpp
+    lsp_document_store.h
+    lsp_symbol_index.h
     lsp_server.h
     analysis.h
     analysis_engine.h

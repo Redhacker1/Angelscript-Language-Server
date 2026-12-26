@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace angelscript_lsp::parser_adapter {
@@ -40,11 +41,9 @@ namespace angelscript_lsp::parser_adapter {
             return nullptr;
         }
 
-        const asCScriptNode* FindCallIdentifier(const asCScriptNode& root) {
-            if (root.nodeType == snIdentifier) return &root;
-            for (auto* child = root.firstChild; child; child = child->next)
-                if (const auto* found = FindCallIdentifier(*child)) return found;
-            return nullptr;
+        bool IsValidSpan(const std::size_t position, const std::size_t length, const std::size_t sourceSize,
+                         const bool allowEmpty = false) {
+            return (allowEmpty || length > 0) && position <= sourceSize && length <= sourceSize - position;
         }
 
         bool FollowsMemberAccess(const std::string& source, const std::size_t offset) {
@@ -55,8 +54,7 @@ namespace angelscript_lsp::parser_adapter {
 
         bool CopyNode(const asCScriptNode& sourceNode, const std::string& source, Node& destination) {
             destination.kind = ConvertNodeKind(sourceNode.nodeType);
-            if (sourceNode.tokenLength > 0 && sourceNode.tokenPos <= source.size() &&
-                sourceNode.tokenLength <= source.size() - sourceNode.tokenPos) {
+            if (IsValidSpan(sourceNode.tokenPos, sourceNode.tokenLength, source.size())) {
                 destination.hasRange = true;
                 destination.range = {sourceNode.tokenPos, sourceNode.tokenPos + sourceNode.tokenLength};
             }
@@ -66,8 +64,7 @@ namespace angelscript_lsp::parser_adapter {
                 for (auto* child = sourceNode.firstChild; child && child->nodeType != snParameterList; child = child->next)
                     if (child->nodeType == snIdentifier)
                         nameNode = child;
-                if (nameNode && nameNode->tokenLength > 0 && nameNode->tokenPos <= source.size() &&
-                    nameNode->tokenLength <= source.size() - nameNode->tokenPos) {
+                if (nameNode && IsValidSpan(nameNode->tokenPos, nameNode->tokenLength, source.size())) {
                     destination.nameStart = nameNode->tokenPos;
                     destination.name.assign(source, nameNode->tokenPos, nameNode->tokenLength);
                     destination.hasName = true;
@@ -75,16 +72,14 @@ namespace angelscript_lsp::parser_adapter {
             }
 
             if (sourceNode.nodeType == snFunctionCall) {
-                const auto* name = FindCallIdentifier(sourceNode);
-                if (name && name->tokenLength > 0 && name->tokenPos <= source.size() &&
-                    name->tokenLength <= source.size() - name->tokenPos) {
+                const auto* name = FindNode(sourceNode, snIdentifier);
+                if (name && IsValidSpan(name->tokenPos, name->tokenLength, source.size())) {
                     destination.hasName = true;
                     destination.nameStart = name->tokenPos;
                     destination.name.assign(source, name->tokenPos, name->tokenLength);
                 }
                 const auto* arguments = FindNode(sourceNode, snArgList);
-                if (arguments && arguments->tokenPos <= source.size() &&
-                    arguments->tokenLength <= source.size() - arguments->tokenPos) {
+                if (arguments && IsValidSpan(arguments->tokenPos, arguments->tokenLength, source.size(), true)) {
                     destination.hasArgumentsRange = true;
                     destination.argumentsRange = {arguments->tokenPos, arguments->tokenPos + arguments->tokenLength};
                 }
@@ -93,8 +88,7 @@ namespace angelscript_lsp::parser_adapter {
             if (sourceNode.nodeType == snDeclaration) {
                 const auto* dataType = sourceNode.firstChild;
                 while (dataType && dataType->nodeType != snDataType) dataType = dataType->next;
-                if (dataType && dataType->tokenLength > 0 && dataType->tokenPos <= source.size() &&
-                    dataType->tokenLength <= source.size() - dataType->tokenPos) {
+                if (dataType && IsValidSpan(dataType->tokenPos, dataType->tokenLength, source.size())) {
                     const auto* firstName = dataType->next;
                     while (firstName && firstName->nodeType != snIdentifier) firstName = firstName->next;
                     auto typeEnd = firstName && firstName->tokenPos >= dataType->tokenPos &&
@@ -106,18 +100,13 @@ namespace angelscript_lsp::parser_adapter {
                     if (type.find("/*") != std::string::npos || type.find("//") != std::string::npos)
                         type = source.substr(dataType->tokenPos, dataType->tokenLength);
                     for (auto* child = sourceNode.firstChild; child; child = child->next) {
-                        if (child->nodeType != snIdentifier || child->tokenLength == 0 ||
-                            child->tokenPos > source.size() || child->tokenLength > source.size() - child->tokenPos ||
+                        if (child->nodeType != snIdentifier ||
+                            !IsValidSpan(child->tokenPos, child->tokenLength, source.size()) ||
                             FollowsMemberAccess(source, child->tokenPos))
                             continue;
-                        Node variable;
-                        variable.kind = NodeKind::Variable;
-                        variable.hasRange = true;
-                        variable.range = {child->tokenPos, child->tokenPos + child->tokenLength};
-                        variable.hasName = true;
-                        variable.nameStart = child->tokenPos;
-                        variable.name.assign(source, child->tokenPos, child->tokenLength);
-                        variable.type = type;
+                        auto variable = source_structure::MakeNamedVariable(
+                            std::string_view(source).substr(child->tokenPos, child->tokenLength),
+                            {child->tokenPos, child->tokenPos + child->tokenLength}, type);
                         if (destination.hasRange && destination.range.start <= variable.nameStart &&
                             variable.range.end <= destination.range.end) {
                             variable.hasDeclarationRange = true;
@@ -164,9 +153,7 @@ namespace angelscript_lsp::parser_adapter {
                             std::function<void(Node&, ByteRange)> annotate = [&](Node& node, ByteRange scope) {
                                 if (node.kind == NodeKind::StatementBlock && node.hasRange) scope = node.range;
                                 if (node.kind == NodeKind::Variable && node.hasName) {
-                                    node.hasScopeRange = true;
-                                    node.scopeRange = scope;
-                                    node.ownerFunction = destination.name;
+                                    source_structure::SetLocalOwnership(node, scope, destination.name);
                                     node.ownerFunctionStart = destination.nameStart;
                                 }
                                 for (auto& child : node.children) annotate(child, scope);

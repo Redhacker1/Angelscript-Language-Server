@@ -50,11 +50,15 @@ An explicitly configured module list replaces the discovered or default layout. 
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `coppercubeAngelScript.apiDirectories` | `[]` | Workspace-relative native declaration files or folders; supply the API declarations appropriate for the current project. |
-| `coppercubeAngelScript.modules` | `[]` | Optional module definitions; an empty list uses the workspace manifest or default workspace module. |
-| `coppercubeAngelScript.analyzeOnChange` | `true` | Re-analyze after edits; disable for large workspaces and analyze on save instead. |
-| `coppercubeAngelScript.enableDiagnostics` | `true` | Publish compiler diagnostics while keeping other language features available. |
-| `coppercubeAngelScript.maxCompletionItems` | `500` | Maximum completion items returned, from 1 to 2000. |
+| `angelscript.apiDirectories` | `[]` | Workspace-relative native declaration files or folders; supply the API declarations appropriate for the current project. |
+| `angelscript.modules` | `[]` | Optional module definitions; an empty list uses the workspace manifest or default workspace module. |
+| `angelscript.analyzeOnChange` | `true` | Re-analyze after edits; disable for large workspaces and analyze on save instead. |
+| `angelscript.enableDiagnostics` | `true` | Publish compiler diagnostics while keeping other language features available. |
+| `angelscript.maxCompletionItems` | `500` | Maximum completion items returned, from 1 to 2000. |
+
+Each setting also accepts the existing `coppercubeAngelScript.*` name. For each setting, explicit workspace values take precedence over explicit user values; at the same scope, `angelscript.*` wins over `coppercubeAngelScript.*`. Explicit empty arrays and `false` count as configured values. Defaults apply only when neither name is explicitly configured. The extension reads workspace-wide settings without a folder scope and uses the first workspace folder as its root.
+
+The API and module picker commands edit the effective values and save at workspace scope. They update an existing legacy workspace setting when no neutral workspace setting exists; otherwise they write the neutral setting. Existing command identifiers and the worker's configuration protocol remain unchanged.
 
 Open the `AngelScript: Open Settings` command to see all extension settings together. Boolean and numeric controls use VS Code's standard settings editors; API paths and module graphs can be managed with their dedicated picker commands. Open documents are sent as unsaved overlays to the worker. AngelScript performs preprocessing, compilation, native registration and reflection; the LSP layer maps those results to editor requests, including semantic tokens for reflected script/native classes and interfaces. Native interface declarations must remain `interface` declarations in the API file so the compiler and reflection model agree. Completion filters reflected/source symbols by the current word and receiver, includes substring matches, and ranks prefix and simple return-type matches first. Hover and go-to-definition use reflected signatures and source locations when available. For incomplete edits, hover and member completion may reuse last-successful function-local inference only if the function header and complete local declaration statement are unchanged; it does not apply to inlay hints. Lexical extraction remains a conservative fallback, and these features are best-effort rather than full semantic analysis.
 

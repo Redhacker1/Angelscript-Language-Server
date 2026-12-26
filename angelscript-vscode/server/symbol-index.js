@@ -29,6 +29,8 @@ function collectFiles(directory) {
 }
 
 function maskCommentsAndStrings(text) {
+  // Keep newlines and offsets intact while blanking tokens that could be
+  // mistaken for declarations by the tolerant regex-based scanner.
   const chars = text.split('');
   let state = 'code';
   for (let index = 0; index < chars.length; index += 1) {
@@ -116,6 +118,8 @@ function namespaceAt(offset, namespaceRegions) {
 }
 
 function scanSource(filePath, text) {
+  // This fallback is deliberately lexical rather than a second compiler. Its
+  // scope ranges and source locations remain useful when edits do not compile.
   const symbols = [];
   const code = maskCommentsAndStrings(text);
   const classRegions = findRegions(code, /\b(?:class|interface|struct)\s+([A-Za-z_]\w*)[^;{}]*\{/g);
@@ -255,6 +259,8 @@ function currentNamespaceOwner(index, text, position, currentUri) {
 }
 
 function resolveVariable(index, name, text, position, currentUri) {
+  // Resolve nearest in-scope locals first, then the current class and namespace;
+  // this avoids same-name declarations elsewhere winning editor requests.
   const offset = offsetAt(text, position);
   const classOwner = currentClassOwner(index, text, position, currentUri);
   const namespaceOwner = currentNamespaceOwner(index, text, position, currentUri);
@@ -275,6 +281,8 @@ function receiverContext(before) {
 }
 
 function resolveReceiverType(index, receiver, text, position, currentUri) {
+  // Resolve simple dotted/indexed chains only. Arbitrary expressions require
+  // semantic expression typing and intentionally fall back to no receiver.
   const segments = receiver.match(/[A-Za-z_]\w*(?:\s*\[[^\]]*\])?/g) || [];
   if (!segments.length) return undefined;
   let type;
@@ -366,6 +374,8 @@ function reflectedLocation(symbol, textByPath) {
 }
 
 function mergeReflectedSymbols(sourceSymbols, reflectedSymbols, textByPath) {
+  // Reflection has stronger signatures/types, while the lexical scan often
+  // supplies the source location that AngelScript does not report for natives.
   const result = sourceSymbols.map(symbol => ({ ...symbol }));
   const usedSourceSymbols = new Set();
   for (const reflected of reflectedSymbols) {
@@ -496,6 +506,11 @@ function bestSymbol(index, symbols, text, position, currentUri) {
 function completionItems(index, text, position, currentUri = '') {
   const before = (text.split(/\r?\n/)[position.line] || '').slice(0, position.character);
   const prefix = (before.match(/[A-Za-z_][A-Za-z0-9_]*$/) || [''])[0];
+  const replacement = wordAt(text, position);
+  const replacementRange = {
+    start: { line: position.line, character: replacement.start },
+    end: { line: position.line, character: replacement.end }
+  };
   const member = receiverContext(before);
   let candidates;
   if (member) {
@@ -512,6 +527,8 @@ function completionItems(index, text, position, currentUri = '') {
   }
   const kind = { method: 2, function: 3, variable: 6, property: 10, parameter: 6, class: 7, interface: 8, struct: 22, enum: 13, enumValue: 20, funcdef: 25, namespace: 9 };
   const unique = new Map();
+  // Ranking is a preference, not type checking: exact/prefix matches and a
+  // simple assignment's expected type influence order without filtering items.
   const expected = expectedType(index, before, prefix, text, position, currentUri);
   const query = prefix.toLowerCase();
   const ranked = [];
@@ -536,6 +553,8 @@ function completionItems(index, text, position, currentUri = '') {
   ranked.sort((left, right) => right.score - left.score || left.item.label.localeCompare(right.item.label));
   return ranked.slice(0, 500).map(({ item, score }) => ({
     ...item,
+    filterText: prefix || item.label,
+    textEdit: { range: replacementRange, newText: item.label },
     sortText: `${String(Math.max(0, 999999 - score)).padStart(6, '0')}_${item.label.toLowerCase()}`
   }));
 }

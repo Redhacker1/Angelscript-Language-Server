@@ -3,13 +3,23 @@
 #include "analysis.h"
 #include "analysis_engine.h"
 #include "analysis_json.h"
+#include "lsp_document_store.h"
+#include "lsp_protocol.h"
 #include "lsp_server.h"
+#include "lsp_symbol_index.h"
+#include "path_utils.h"
 #include "jsonxx.h"
+#include "reflection_symbols.h"
+#include "scoped_default_namespace.h"
 #include "compiler/analysis_ir.h"
 #include "compiler/conversion_classifier.h"
 #include "compiler/parser_adapter.h"
 #include "compiler/source_index.h"
 #include "compiler/source_structure.h"
+#include "features/document_symbols.h"
+#include "features/folding_ranges.h"
+#include "features/signature_help.h"
+#include "features/selection_ranges.h"
 #include "script_tokenizer.h"
 
 #include <algorithm>
@@ -17,9 +27,12 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -27,6 +40,141 @@ namespace
 std::string Frame(const std::string& message)
 {
     return "Content-Length: " + std::to_string(message.size()) + "\r\n\r\n" + message;
+}
+
+using JsonField = std::pair<std::string, jsonxx::Value>;
+
+template <typename T>
+jsonxx::Value JsonValue(const T& value)
+{
+    return jsonxx::Value(value);
+}
+
+jsonxx::Object JsonObject(std::initializer_list<JsonField> fields)
+{
+    jsonxx::Object object;
+    for (const auto& [key, value] : fields) object.import(key, value);
+    return object;
+}
+
+jsonxx::Array JsonArray(std::initializer_list<jsonxx::Value> values)
+{
+    jsonxx::Array array;
+    for (const auto& value : values) array.append(value);
+    return array;
+}
+
+jsonxx::Object JsonRpcRequest(const int id, const std::string& method, const jsonxx::Value& params)
+{
+    return JsonObject({
+        {"jsonrpc", JsonValue("2.0")},
+        {"id", JsonValue(id)},
+        {"method", JsonValue(method)},
+        {"params", params}
+    });
+}
+
+jsonxx::Object JsonRpcNotification(const std::string& method, const jsonxx::Value& params)
+{
+    return JsonObject({
+        {"jsonrpc", JsonValue("2.0")},
+        {"method", JsonValue(method)},
+        {"params", params}
+    });
+}
+
+std::string Frame(const jsonxx::Object& message)
+{
+    return Frame(message.json());
+}
+
+TEST_CASE("JSON builders serialize strings, numbers, booleans, and nested values", "[json]")
+{
+    REQUIRE(analysis_json::JsonObjectBuilder()
+                .String("key\"", "line\n\t")
+                .Number("negative", -7)
+                .Number("unsigned", 4294967295u)
+                .Raw("nested", analysis_json::JsonObjectBuilder().Boolean("valid", true).Finish())
+                .Finish() ==
+            "{\"key\\\"\":\"line\\n\\t\",\"negative\":-7,\"unsigned\":4294967295,\"nested\":{\"valid\":true}}");
+
+    REQUIRE(analysis_json::JsonArrayBuilder()
+                .String("array\n")
+                .Number(-1)
+                .Boolean(false)
+                .Raw(analysis_json::JsonObjectBuilder().Boolean("valid", false).Finish())
+                .Finish() == "[\"array\\n\",-1,false,{\"valid\":false}]");
+
+    AnalysisResult result;
+    result.diagnostics.push_back({"path\"\n", -2, 4, 8, "message\\\t"});
+    jsonxx::Object serializedResult;
+    REQUIRE(serializedResult.parse(SerializeAnalysisResult(result)));
+    const auto diagnostics = serializedResult.get<jsonxx::Array>("diagnostics");
+    REQUIRE(diagnostics.size() == 1);
+    const auto diagnostic = diagnostics.get<jsonxx::Object>(0);
+    CHECK(diagnostic.get<jsonxx::String>("path") == "path\"\n");
+    CHECK(diagnostic.get<jsonxx::Number>("row") == -2);
+    CHECK(diagnostic.get<jsonxx::String>("message") == "message\\\t");
+    CHECK(serializedResult.get<jsonxx::Array>("symbols").empty());
+    CHECK(serializedResult.get<jsonxx::Array>("conversions").empty());
+    CHECK(serializedResult.get<jsonxx::Array>("nativeApiFiles").empty());
+    CHECK(serializedResult.get<jsonxx::Array>("modules").empty());
+    CHECK(serializedResult.get<jsonxx::Boolean>("engineReady") == false);
+}
+
+TEST_CASE("Matching delimiter search respects bounds and validates cached matches", "[tokenizer]")
+{
+    const std::vector<script_tokenizer::Token> tokens{
+        {"(", 0, 1}, {"(", 1, 2}, {")", 2, 3}, {")", 3, 4}};
+    const std::vector<std::size_t> matchingDelimiters{3, 2, 1, 0};
+    CHECK(script_tokenizer::FindMatchingDelimiter(tokens, 0, tokens.size(), "(", ")", &matchingDelimiters) == 3);
+    CHECK(script_tokenizer::FindMatchingDelimiter(tokens, 0, 3, "(", ")", &matchingDelimiters) == 3);
+
+    const std::vector<std::size_t> invalidMatchingDelimiters{1, 0, 3, 2};
+    CHECK(script_tokenizer::FindMatchingDelimiter(tokens, 0, tokens.size(), "(", ")",
+                                                  &invalidMatchingDelimiters) == 3);
+
+    const std::vector<script_tokenizer::Token> incomplete{{"(", 0, 1}, {"(", 1, 2}, {")", 2, 3}};
+    CHECK(script_tokenizer::FindMatchingDelimiter(incomplete, 0, incomplete.size(), "(", ")") ==
+          incomplete.size());
+}
+
+class TestNamespaceContext
+{
+public:
+    explicit TestNamespaceContext(std::string nameSpace) : nameSpace(std::move(nameSpace)) {}
+
+    const char* GetDefaultNamespace() const { return nameSpace.c_str(); }
+
+    int SetDefaultNamespace(const char* value)
+    {
+        if (value == failedNamespace)
+            return -1;
+        nameSpace = value;
+        return 0;
+    }
+
+    std::string nameSpace;
+    std::string failedNamespace;
+};
+
+TEST_CASE("Scoped default namespace restores the previous namespace", "[angelscript][namespace]")
+{
+    TestNamespaceContext context("outer");
+    {
+        angelscript_lsp::ScopedDefaultNamespace namespaceGuard(context, "inner");
+        REQUIRE(namespaceGuard);
+        CHECK(context.nameSpace == "inner");
+    }
+    CHECK(context.nameSpace == "outer");
+
+    context.failedNamespace = "unavailable";
+    {
+        angelscript_lsp::ScopedDefaultNamespace namespaceGuard(context, context.failedNamespace);
+        CHECK_FALSE(static_cast<bool>(namespaceGuard));
+        CHECK(context.nameSpace == "outer");
+    }
+    CHECK(context.nameSpace == "outer");
 }
 
 TEST_CASE("AngelScript tokenizer ignores shared lookalikes in comments and strings", "[angelscript][tokenizer]")
@@ -70,6 +218,129 @@ TEST_CASE("AngelScript tokenizer bounds malformed and incomplete input", "[angel
         CHECK(token.end <= source.size());
         CHECK(token.text == source.substr(token.start, token.end - token.start));
     }
+    engine->Release();
+}
+
+TEST_CASE("Token helpers locate starts and split nested comma lists", "[angelscript][tokenizer]")
+{
+    std::vector<script_tokenizer::Token> tokens{
+        {"first", 0, 5}, {",", 5, 6}, {"call", 7, 11}, {"(", 11, 12},
+        {"inner", 12, 17}, {",", 17, 18}, {"value", 19, 24}, {")", 24, 25},
+        {",", 25, 26}, {"array", 27, 32}, {"<", 32, 33}, {"int", 33, 36},
+        {",", 36, 37}, {"float", 38, 43}, {">", 43, 44}, {",", 44, 45},
+        {"{", 46, 47}, {"left", 47, 51}, {",", 51, 52}, {"right", 53, 58},
+        {"}", 58, 59}, {",", 59, 60}, {"last", 61, 65}
+    };
+    CHECK(script_tokenizer::LowerBoundByStart(tokens, 7)->text == "call");
+    CHECK(script_tokenizer::LowerBoundByStart(tokens, 6)->text == "call");
+
+    script_tokenizer::TopLevelCommaOptions options;
+    options.parentheses = true;
+    options.braces = true;
+    options.angleBrackets = true;
+    std::vector<std::size_t> commas;
+    script_tokenizer::ForEachTopLevelComma(tokens, 0, tokens.size(), options,
+                                           [&](const std::size_t comma) { commas.push_back(comma); });
+    const std::vector<std::size_t> expectedCommas{1, 8, 15, 21};
+    CHECK(commas == expectedCommas);
+
+    const std::vector<script_tokenizer::Token> segmentTokens{
+        {"first", 0, 5}, {",", 5, 6}, {",", 6, 7}, {"group", 7, 12}, {"(", 12, 13},
+        {"inner", 13, 18}, {",", 18, 19}, {"value", 19, 24}, {")", 24, 25}, {",", 25, 26},
+        {"last", 27, 31}
+    };
+    script_tokenizer::TopLevelSegmentOptions segmentOptions;
+    std::vector<std::pair<std::size_t, std::size_t>> segments;
+    std::vector<bool> hasSeparators;
+    script_tokenizer::ForEachTopLevelSegment(segmentTokens, 0, segmentTokens.size(), ",", segmentOptions,
+        [&](const std::size_t begin, const std::size_t end, const bool hasSeparator) {
+            segments.emplace_back(begin, end);
+            hasSeparators.push_back(hasSeparator);
+        });
+    const std::vector<std::pair<std::size_t, std::size_t>> expectedSegments{
+        {0, 1}, {2, 2}, {3, 9}, {10, 11}
+    };
+    CHECK(segments == expectedSegments);
+    CHECK(hasSeparators == std::vector<bool>{true, true, true, false});
+
+    const std::vector<script_tokenizer::Token> unmatchedGroup{
+        {"call", 0, 4}, {"(", 4, 5}, {"first", 5, 10}, {",", 10, 11}, {"second", 11, 17}
+    };
+    segmentOptions.parentheses = true;
+    segmentOptions.skipMatchedGroups = true;
+    segmentOptions.unmatchedGroupsAreTopLevel = true;
+    std::vector<std::pair<std::size_t, std::size_t>> unmatchedSegments;
+    script_tokenizer::ForEachTopLevelSegment(unmatchedGroup, 0, unmatchedGroup.size(), ",", segmentOptions,
+        [&](const std::size_t begin, const std::size_t end, const bool) {
+            unmatchedSegments.emplace_back(begin, end);
+        });
+    CHECK(unmatchedSegments == std::vector<std::pair<std::size_t, std::size_t>>{{0, 3}, {4, 5}});
+    segmentOptions.unmatchedGroupsAreTopLevel = false;
+    unmatchedSegments.clear();
+    script_tokenizer::ForEachTopLevelSegment(unmatchedGroup, 0, unmatchedGroup.size(), ",", segmentOptions,
+        [&](const std::size_t begin, const std::size_t end, const bool) {
+            unmatchedSegments.emplace_back(begin, end);
+        });
+    CHECK(unmatchedSegments == std::vector<std::pair<std::size_t, std::size_t>>{{0, 5}});
+}
+
+TEST_CASE("Source structure segments template parameters and empty call arguments", "[angelscript][parser]")
+{
+    auto engine = asCreateScriptEngine(ANGELSCRIPT_VERSION);
+    REQUIRE(engine);
+    const std::string source =
+        "void target(Foo<int, float> first, int second) {} void caller() { target(, second,); }";
+    std::string masked;
+    const auto tokens = script_tokenizer::Tokenize(*engine, source, &masked);
+    const auto parsed = angelscript_lsp::source_structure::ParseTokens(source, tokens, {});
+    REQUIRE(parsed.parsed);
+
+    const auto* target = angelscript_lsp::source_structure::FindFunction(
+        parsed, source.find("target"), "target");
+    REQUIRE(target);
+    std::vector<const angelscript_lsp::source_structure::Node*> parameters;
+    for (const auto& child : target->children)
+        if (child.kind == angelscript_lsp::source_structure::NodeKind::Variable)
+            parameters.push_back(&child);
+    REQUIRE(parameters.size() == 2);
+    CHECK(parameters[0]->name == "first");
+    CHECK(parameters[0]->type == "Foo<int, float>");
+    CHECK(parameters[1]->name == "second");
+
+    const auto callStart = source.find("target(", source.find("caller"));
+    const auto calls = angelscript_lsp::source_structure::NodesOfKind(
+        parsed, angelscript_lsp::source_structure::NodeKind::Call);
+    const auto call = std::find_if(calls.begin(), calls.end(), [&](const auto* node) {
+        return node->nameStart == callStart;
+    });
+    REQUIRE(call != calls.end());
+    std::vector<const angelscript_lsp::source_structure::Node*> arguments;
+    for (const auto& child : (*call)->children)
+        if (child.kind == angelscript_lsp::source_structure::NodeKind::Argument)
+            arguments.push_back(&child);
+    REQUIRE(arguments.size() == 3);
+    const auto firstComma = source.find(',', callStart);
+    const auto trailingComma = source.find(",);", callStart);
+    CHECK(arguments[0]->range.start == firstComma);
+    CHECK(arguments[0]->range.end == firstComma);
+    CHECK(source.substr(arguments[1]->range.start,
+                        arguments[1]->range.end - arguments[1]->range.start) == "second");
+    CHECK(arguments[2]->range.start == trailingComma + 1);
+    CHECK(arguments[2]->range.end == trailingComma + 1);
+
+    const std::string incompleteSource = "void caller() { broken(1, nested(2, 3";
+    std::string incompleteMasked;
+    const auto incompleteTokens = script_tokenizer::Tokenize(*engine, incompleteSource, &incompleteMasked);
+    const auto incomplete = angelscript_lsp::source_structure::ParseTokens(incompleteSource, incompleteTokens, {});
+    const auto incompleteCalls = angelscript_lsp::source_structure::NodesOfKind(
+        incomplete, angelscript_lsp::source_structure::NodeKind::Call);
+    const auto brokenCall = std::find_if(incompleteCalls.begin(), incompleteCalls.end(), [](const auto* node) {
+        return node->name == "broken";
+    });
+    REQUIRE(brokenCall != incompleteCalls.end());
+    CHECK(std::count_if((*brokenCall)->children.begin(), (*brokenCall)->children.end(), [](const auto& child) {
+        return child.kind == angelscript_lsp::source_structure::NodeKind::Argument;
+    }) == 3);
     engine->Release();
 }
 
@@ -199,6 +470,51 @@ TEST_CASE("AngelScript conversion classifier uses public reflection facts", "[an
     CHECK(angelscript_lsp::compiler::IsRelevantImplicitConversion(facts));
     facts.sourceIsConstant = true;
     CHECK_FALSE(angelscript_lsp::compiler::IsRelevantImplicitConversion(facts));
+    engine->Release();
+}
+
+TEST_CASE("Reflected script parameters reuse metadata after variable locals", "[angelscript][reflection]")
+{
+    auto engine = asCreateScriptEngine(ANGELSCRIPT_VERSION);
+    REQUIRE(engine);
+    auto* module = engine->GetModule("reflection-parameters", asGM_ALWAYS_CREATE);
+    REQUIRE(module);
+    REQUIRE(module->AddScriptSection("reflection-parameters",
+        "void inspect(int first, int, float third = 2.5f) { int local; }") >= 0);
+    REQUIRE(module->Build() >= 0);
+
+    const auto* function = module->GetFunctionByName("inspect");
+    REQUIRE(function);
+    int metadataTypeId = 0;
+    asDWORD flags = 0;
+    const char* metadataName = nullptr;
+    const char* defaultArgument = nullptr;
+    REQUIRE(function->GetParam(2, &metadataTypeId, &flags, &metadataName, &defaultArgument) >= 0);
+    int localTypeId = 0;
+    const char* localName = nullptr;
+    REQUIRE(function->GetParam(2, &localTypeId, nullptr, &localName) >= 0);
+    CHECK(localTypeId == metadataTypeId);
+    REQUIRE(metadataName);
+    REQUIRE(localName);
+    CHECK(localName == std::string(metadataName));
+
+    std::vector<angelscript_lsp::reflection::ReflectedSymbol> symbols;
+    angelscript_lsp::reflection::AccessorPropertyIndex accessorPropertyIndex;
+    angelscript_lsp::reflection::ReflectModuleSymbols(module, {}, symbols, accessorPropertyIndex);
+    const auto symbol = std::ranges::find_if(symbols, [](const auto& candidate) {
+        return candidate.name == "inspect";
+    });
+    REQUIRE(symbol != symbols.end());
+    REQUIRE(symbol->parameters.size() == 3);
+    CHECK(symbol->parameters[0].name == "first");
+    CHECK(symbol->parameters[1].name.empty());
+    CHECK(symbol->parameters[2].name == "third");
+    CHECK(symbol->parameters[2].defaultArgument == (defaultArgument ? defaultArgument : ""));
+    CHECK(symbol->parameters[2].flags == flags);
+    const std::vector<std::pair<std::string, std::string>> expectedLocals{
+        {"first", "int"}, {"third", "float"}, {"local", "int"},
+        {"first", "int"}, {"third", "float"}};
+    CHECK(symbol->locals == expectedLocals);
     engine->Release();
 }
 
@@ -377,6 +693,9 @@ TEST_CASE("AngelScript source providers expose locals, scopes, calls and selecti
         REQUIRE(parameter != nullptr);
         REQUIRE(local != nullptr);
         REQUIRE(inner != nullptr);
+        CHECK(angelscript_lsp::source_structure::IsParameter(*document, *parameter));
+        CHECK_FALSE(angelscript_lsp::source_structure::IsParameter(*document, *local));
+        CHECK_FALSE(angelscript_lsp::source_structure::IsParameter(*document, *inner));
         CHECK(parameter->ownerFunction == "outer");
         CHECK(local->ownerFunction == "outer");
         CHECK(inner->ownerFunction == "outer");
@@ -612,8 +931,16 @@ TEST_CASE("AngelScript analysis JSON helpers preserve module compatibility and e
     CHECK(analysis_json::EscapeString(value) == "quote\\\" slash\\\\ control\\u0001\\nemoji \xF0\x9F\x98\x80");
     CHECK(analysis_json::Quote(value) == "\"" + analysis_json::EscapeString(value) + "\"");
 
-    jsonxx::Object object;
-    REQUIRE(object.parse(R"({"name":"","path":"legacy","paths":["", "first", 7, null],"dependsOn":["base", false, "common"]})"));
+    const auto object = JsonObject({
+        {"name", JsonValue("")},
+        {"path", JsonValue("legacy")},
+        {"paths", JsonValue(JsonArray({
+            JsonValue(""), JsonValue("first"), JsonValue(7), JsonValue(jsonxx::Null{})
+        }))},
+        {"dependsOn", JsonValue(JsonArray({
+            JsonValue("base"), JsonValue(false), JsonValue("common")
+        }))}
+    });
     const auto jsonModule = analysis_json::ReadModule(object, false);
     CHECK(jsonModule.name.empty());
     CHECK(jsonModule.paths == std::vector<std::string>{"", "first"});
@@ -622,13 +949,14 @@ TEST_CASE("AngelScript analysis JSON helpers preserve module compatibility and e
     const auto manifestModule = analysis_json::ReadModule(object, true);
     CHECK(manifestModule.name.empty());
 
-    jsonxx::Object pathFallback;
-    REQUIRE(pathFallback.parse(R"({"path":"legacy"})"));
+    const auto pathFallback = JsonObject({{"path", JsonValue("legacy")}});
     CHECK(analysis_json::ReadModule(pathFallback, false).paths == std::vector<std::string>{"legacy"});
     CHECK(analysis_json::ReadModule(pathFallback, true).name == "legacy");
 
-    jsonxx::Object explicitEmptyPaths;
-    REQUIRE(explicitEmptyPaths.parse(R"({"path":"legacy","paths":[]})"));
+    const auto explicitEmptyPaths = JsonObject({
+        {"path", JsonValue("legacy")},
+        {"paths", JsonValue(JsonArray({}))}
+    });
     CHECK(analysis_json::ReadModule(explicitEmptyPaths, true).paths.empty());
 }
 
@@ -757,51 +1085,267 @@ std::filesystem::path UniqueTempPath(const std::string& prefix)
 }
 }
 
+TEST_CASE("AngelScript document store preserves overlays and invalidates source indexes", "[angelscript][document-store]")
+{
+    namespace document_store = angelscript_lsp::document_store;
+    const auto root = UniqueTempPath("angelscript-document-store-test-");
+    const auto path = root / "source.as";
+    std::filesystem::create_directories(root);
+    {
+        std::ofstream source(path, std::ios::binary);
+        source << "int fromDisk;";
+    }
+
+    document_store::Store store;
+    int builds = 0;
+    const document_store::Store::IndexBuilder build = [&](const std::string& source) {
+        ++builds;
+        auto index = std::make_shared<document_store::SourceIndex>();
+        index->sourceText = source;
+        return index;
+    };
+
+    const auto diskIndex = store.SourceIndexForPath(path.string(), build);
+    REQUIRE(diskIndex);
+    CHECK(diskIndex->sourceText == "int fromDisk;");
+    CHECK(store.SourceIndexForPath(path.string(), build) == diskIndex);
+    CHECK(builds == 1);
+
+    auto& overlay = store["file:///source.as"];
+    overlay.uri = "file:///source.as";
+    overlay.path = path.string();
+    overlay.text = "int fromBuffer;";
+    const auto overlayIndex = store.SourceIndexForPath(path.string(), build);
+    REQUIRE(overlayIndex);
+    CHECK(overlayIndex->sourceText == "int fromBuffer;");
+    CHECK(overlayIndex != diskIndex);
+
+    overlay.text = "int editedBuffer;";
+    ++overlay.revision;
+    const auto editedIndex = store.SharedSourceIndex(overlay, build);
+    REQUIRE(editedIndex);
+    CHECK(editedIndex->sourceText == "int editedBuffer;");
+    CHECK(editedIndex != overlayIndex);
+    CHECK(builds == 3);
+
+    store.erase(overlay.uri);
+    CHECK(store.SourceIndexForPath(path.string(), build) == diskIndex);
+    CHECK(builds == 3);
+    {
+        std::ofstream source(path, std::ios::binary | std::ios::trunc);
+        source << "int changedOnDisk;";
+    }
+    const auto changedDiskIndex = store.SourceIndexForPath(path.string(), build);
+    REQUIRE(changedDiskIndex);
+    CHECK(changedDiskIndex != diskIndex);
+    CHECK(changedDiskIndex->sourceText == "int changedOnDisk;");
+    CHECK(builds == 4);
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript symbol index preserves exact and substring ordering after rebuild", "[angelscript][symbol-index]")
+{
+    angelscript_lsp::symbol_index::Index index;
+    index.Rebuild({"Foo", "foobar", "food", "Bar", "Foo"});
+
+    CHECK((index.Candidates("Foo") == std::vector<std::size_t>{0, 4}));
+    CHECK((index.Candidates("foo", true) == std::vector<std::size_t>{0, 1, 2, 4}));
+    CHECK((index.Candidates("FOO", true) == std::vector<std::size_t>{0, 1, 2, 4}));
+
+    index.Rebuild({"newName"});
+    CHECK(index.Candidates("Foo").empty());
+    CHECK((index.Candidates("new", true) == std::vector<std::size_t>{0}));
+}
+
+TEST_CASE("AngelScript indexed source features cover ranges and symbols", "[angelscript][features]")
+{
+    auto engine = asCreateScriptEngine(ANGELSCRIPT_VERSION);
+    REQUIRE(engine);
+    SECTION("folding and selection")
+    {
+        const std::string source = "void run() {\n    int value = 1;\n}\n";
+        const auto index = angelscript_lsp::source_index::Build(*engine, source);
+
+        const auto folds = angelscript_lsp::features::folding_ranges::Compute(index);
+        REQUIRE_FALSE(folds.empty());
+        CHECK(folds.front().startLine < folds.front().endLine);
+
+        const auto offset = source.find("value");
+        const auto position = angelscript_lsp::source_index::PositionAt(index, offset);
+        const auto selections = angelscript_lsp::features::selection_ranges::Compute(index, position);
+        REQUIRE_FALSE(selections.empty());
+        CHECK(selections.front().start.character <= position.character);
+        CHECK(selections.front().end.character >= position.character);
+    }
+
+    SECTION("document symbol containers")
+    {
+        const std::string source = "namespace Outer { class Thing { void method() { int local; } } }\n";
+        const auto index = angelscript_lsp::source_index::Build(*engine, source);
+        const std::string path = "C:\\workspace\\main.as";
+        AnalysisSymbol type;
+        type.name = "Thing";
+        type.kind = "class";
+        type.path = path;
+        type.row = 1;
+        type.column = static_cast<int>(source.find("Thing") + 1);
+        AnalysisSymbol method;
+        method.name = "method";
+        method.kind = "method";
+        method.path = path;
+        method.row = 1;
+        method.column = static_cast<int>(source.find("method") + 1);
+        AnalysisSymbol local;
+        local.name = "local";
+        local.kind = "global";
+        local.path = path;
+        local.row = 1;
+        local.column = static_cast<int>(source.find("local") + 1);
+        const std::vector<const AnalysisSymbol*> symbols{&type, &method, &local};
+
+        const auto hierarchical = angelscript_lsp::features::document_symbols::Compute(
+            index, path, "file:///workspace/main.as", symbols, true);
+        CHECK(hierarchical.find("\"name\":\"Outer\"") != std::string::npos);
+        CHECK(hierarchical.find("\"name\":\"Thing\"") != std::string::npos);
+        CHECK(hierarchical.find("\"name\":\"method\"") != std::string::npos);
+        CHECK(hierarchical.find("\"name\":\"local\"") != std::string::npos);
+        CHECK(hierarchical.find("\"children\":[") != std::string::npos);
+
+        const auto flat = angelscript_lsp::features::document_symbols::Compute(
+            index, path, "file:///workspace/main.as", symbols, false);
+        CHECK(flat.find("\"containerName\":\"Outer\"") != std::string::npos);
+        CHECK(flat.find("\"containerName\":\"Thing\"") != std::string::npos);
+        CHECK(flat.find("\"containerName\":\"method\"") != std::string::npos);
+    }
+    engine->Release();
+}
+
+TEST_CASE("AngelScript signature help handles nested and unresolved calls", "[angelscript][features]")
+{
+    auto engine = asCreateScriptEngine(ANGELSCRIPT_VERSION);
+    REQUIRE(engine);
+    const std::string source = "void caller() { target(1, nested(2, 3), 4); unknown(1, 2); }\n";
+    const auto index = angelscript_lsp::source_index::Build(*engine, source);
+    AnalysisSymbol target;
+    target.name = "target";
+    target.kind = "function";
+    target.detail = "void target(int first, int second, int third)";
+    AnalysisSymbol nested;
+    nested.name = "nested";
+    nested.kind = "function";
+    nested.detail = "int nested(int left, int right)";
+    const auto resolver = [&](const std::size_t tokenIndex, const std::size_t) {
+        std::vector<const AnalysisSymbol*> result;
+        if (index.tokens[tokenIndex].text == "target") result.push_back(&target);
+        else if (index.tokens[tokenIndex].text == "nested") result.push_back(&nested);
+        return result;
+    };
+
+    const auto outerOffset = source.find("4);");
+    const auto outer = angelscript_lsp::features::signature_help::Compute(index, outerOffset, *engine, resolver);
+    CHECK(outer.find("\"activeParameter\":2") != std::string::npos);
+    CHECK(outer.find("\"label\":\"int third\"") != std::string::npos);
+
+    const auto nestedOffset = source.find("3),");
+    const auto nestedHelp = angelscript_lsp::features::signature_help::Compute(index, nestedOffset, *engine, resolver);
+    CHECK(nestedHelp.find("\"activeParameter\":1") != std::string::npos);
+    CHECK(nestedHelp.find("\"label\":\"int right\"") != std::string::npos);
+
+    const auto unknownOffset = source.find("2);");
+    CHECK(angelscript_lsp::features::signature_help::Compute(index, unknownOffset, *engine, resolver) == "null");
+    engine->Release();
+}
+
 TEST_CASE("AngelScript LSP worker serves diagnostics and completion over stdio", "[angelscript][lsp]")
 {
     const auto root = UniqueTempPath("coppercube-angelscript-lsp-cpp-test-");
     const auto scripts = root / "scripts";
     const auto sourcePath = scripts / "main.as";
     std::filesystem::create_directories(scripts);
+    const std::string source =
+        "int ccbNumber() { return 1; }\n"
+        "float ccbFloatValue() { return 1.0f; }\n"
+        "int ccbIntValue() { return 2; }\n"
+        "void use() { float expected = ccb; ccbNumber(); }\n"
+        "// ccbNumber\n";
     {
-        std::ofstream source(sourcePath, std::ios::binary);
-        source << "int ccbNumber() { return 1; }\n"
-                  "float ccbFloatValue() { return 1.0f; }\n"
-                  "int ccbIntValue() { return 2; }\n"
-                  "void use() { float expected = ccb; ccbNumber(); }\n"
-                  "// ccbNumber\n";
+        std::ofstream sourceFile(sourcePath, std::ios::binary);
+        sourceFile << source;
     }
 
     const auto uri = FileUri(sourcePath);
+    const auto textDocument = JsonObject({{"uri", JsonValue(uri)}});
+    const auto positionParams = [&textDocument](const int line, const int character) {
+        return JsonObject({
+            {"textDocument", JsonValue(textDocument)},
+            {"position", JsonValue(JsonObject({
+                {"line", JsonValue(line)},
+                {"character", JsonValue(character)}
+            }))}
+        });
+    };
+    const auto initializeParams = JsonObject({
+        {"rootUri", JsonValue(FileUri(root))},
+        {"capabilities", JsonValue(JsonObject({
+            {"textDocument", JsonValue(JsonObject({
+                {"documentSymbol", JsonValue(JsonObject({
+                    {"hierarchicalDocumentSymbolSupport", JsonValue(true)}
+                }))},
+                {"hover", JsonValue(JsonObject({
+                    {"contentFormat", JsonValue(JsonArray({
+                        JsonValue("markdown"), JsonValue("plaintext")
+                    }))}
+                }))},
+                {"completion", JsonValue(JsonObject({
+                    {"completionItem", JsonValue(JsonObject({
+                        {"documentationFormat", JsonValue(JsonArray({
+                            JsonValue("markdown"), JsonValue("plaintext")
+                        }))}
+                    }))}
+                }))}
+            }))}
+        }))},
+        {"initializationOptions", JsonValue(JsonObject({
+            {"apiDirectories", JsonValue(JsonArray({}))},
+            {"modules", JsonValue(JsonArray({JsonValue(JsonObject({
+                {"name", JsonValue("game")},
+                {"path", JsonValue("scripts")}
+            }))}))}
+        }))}
+    });
     std::ostringstream input;
-    input << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
-        FileUri(root) + "\",\"capabilities\":{\"textDocument\":{\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true}}},\"initializationOptions\":{\"apiDirectories\":[],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\",\"languageId\":\"angelscript\",\"version\":1,\"text\":\"int ccbNumber() { return 1; }\\nfloat ccbFloatValue() { return 1.0f; }\\nint ccbIntValue() { return 2; }\\nvoid use() { float expected = ccb; ccbNumber(); }\\n// ccbNumber\\n\"}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"},\"position\":{\"line\":3,\"character\":33}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"},\"position\":{\"line\":0,\"character\":6}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"},\"position\":{\"line\":0,\"character\":6}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"ccb\"}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/signatureHelp\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"},\"position\":{\"line\":3,\"character\":50}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"},\"position\":{\"line\":0,\"character\":6}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/documentHighlight\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"},\"position\":{\"line\":0,\"character\":6}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"},\"position\":{\"line\":0,\"character\":6},\"newName\":\"renamedNumber\"}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/documentHighlight\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"},\"position\":{\"line\":4,\"character\":3}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\",\"params\":null}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    input << Frame(JsonRpcRequest(1, "initialize", JsonValue(initializeParams)));
+    input << Frame(JsonRpcNotification("initialized", JsonValue(JsonObject({}))));
+    const auto openedDocument = JsonObject({
+        {"uri", JsonValue(uri)},
+        {"languageId", JsonValue("angelscript")},
+        {"version", JsonValue(1)},
+        {"text", JsonValue(source)}
+    });
+    input << Frame(JsonRpcNotification("textDocument/didOpen", JsonValue(JsonObject({
+        {"textDocument", JsonValue(openedDocument)}
+    }))));
+    input << Frame(JsonRpcRequest(2, "textDocument/completion", JsonValue(positionParams(3, 33))));
+    input << Frame(JsonRpcRequest(3, "textDocument/hover", JsonValue(positionParams(0, 6))));
+    input << Frame(JsonRpcRequest(4, "textDocument/definition", JsonValue(positionParams(0, 6))));
+    input << Frame(JsonRpcRequest(5, "textDocument/documentSymbol", JsonValue(JsonObject({
+        {"textDocument", JsonValue(textDocument)}
+    }))));
+    input << Frame(JsonRpcRequest(6, "workspace/symbol", JsonValue(JsonObject({
+        {"query", JsonValue("ccb")}
+    }))));
+    input << Frame(JsonRpcRequest(8, "textDocument/signatureHelp", JsonValue(positionParams(3, 50))));
+    input << Frame(JsonRpcRequest(9, "textDocument/references", JsonValue(positionParams(0, 6))));
+    input << Frame(JsonRpcRequest(10, "textDocument/documentHighlight", JsonValue(positionParams(0, 6))));
+    auto renameParams = positionParams(0, 6);
+    renameParams.import("newName", JsonValue("renamedNumber"));
+    input << Frame(JsonRpcRequest(11, "textDocument/rename", JsonValue(renameParams)));
+    input << Frame(JsonRpcRequest(12, "textDocument/semanticTokens/full", JsonValue(JsonObject({
+        {"textDocument", JsonValue(textDocument)}
+    }))));
+    input << Frame(JsonRpcRequest(13, "textDocument/documentHighlight", JsonValue(positionParams(4, 3))));
+    input << Frame(JsonRpcRequest(7, "shutdown", JsonValue(jsonxx::Null{})));
+    input << Frame(JsonRpcNotification("exit", JsonValue(JsonObject({}))));
 
     std::istringstream protocolInput(input.str());
     std::ostringstream protocolOutput;
@@ -814,7 +1358,7 @@ TEST_CASE("AngelScript LSP worker serves diagnostics and completion over stdio",
     REQUIRE(output.find(",2,") != std::string::npos);
     REQUIRE(output.find("\"signatureHelpProvider\"") != std::string::npos);
     REQUIRE(output.find("\"referencesProvider\":true") != std::string::npos);
-    REQUIRE(output.find("\"renameProvider\":true") != std::string::npos);
+    REQUIRE(output.find("\"renameProvider\":{\"prepareProvider\":true}") != std::string::npos);
     REQUIRE(output.find("\"method\":\"textDocument/publishDiagnostics\"") != std::string::npos);
     REQUIRE(output.find("\"label\":\"ccbFloatValue\"") != std::string::npos);
     REQUIRE(output.find("\"label\":\"ccbIntValue\"") != std::string::npos);
@@ -855,20 +1399,39 @@ TEST_CASE("AngelScript LSP document symbols form a source-ranged hierarchy", "[a
         "void top() { int local; }\n"
         "}\n";
     std::ostringstream input;
-    input << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
-        FileUri(root) + "\",\"capabilities\":{\"textDocument\":{\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true}}}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\",\"version\":1,\"text\":\"" + JsonEscape(source) + "\"}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"}}}");
+    const auto initializeParams = JsonObject({
+        {"rootUri", JsonValue(FileUri(root))},
+        {"capabilities", JsonValue(JsonObject({
+            {"textDocument", JsonValue(JsonObject({
+                {"documentSymbol", JsonValue(JsonObject({
+                    {"hierarchicalDocumentSymbolSupport", JsonValue(true)}
+                }))}
+            }))}
+        }))}
+    });
+    input << Frame(JsonRpcRequest(1, "initialize", JsonValue(initializeParams)));
+    input << Frame(JsonRpcNotification("initialized", JsonValue(JsonObject({}))));
+    const auto textDocument = JsonObject({
+        {"uri", JsonValue(uri)},
+        {"version", JsonValue(1)},
+        {"text", JsonValue(source)}
+    });
+    input << Frame(JsonRpcNotification("textDocument/didOpen", JsonValue(JsonObject({
+        {"textDocument", JsonValue(textDocument)}
+    }))));
+    input << Frame(JsonRpcRequest(2, "textDocument/documentSymbol", JsonValue(JsonObject({
+        {"textDocument", JsonValue(JsonObject({{"uri", JsonValue(uri)}}))}
+    }))));
     const std::string incomplete = "namespace Outer {\nclass Thing {\nvoid unfinished() {\nint local;";
-    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\",\"version\":2},\"contentChanges\":[{\"text\":\"" + JsonEscape(incomplete) + "\"}]}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\"}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":null}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    input << Frame(JsonRpcNotification("textDocument/didChange", JsonValue(JsonObject({
+        {"textDocument", JsonValue(JsonObject({{"uri", JsonValue(uri)}, {"version", JsonValue(2)}}))},
+        {"contentChanges", JsonValue(JsonArray({JsonValue(JsonObject({{"text", JsonValue(incomplete)}}))}))}
+    }))));
+    input << Frame(JsonRpcRequest(3, "textDocument/documentSymbol", JsonValue(JsonObject({
+        {"textDocument", JsonValue(JsonObject({{"uri", JsonValue(uri)}}))}
+    }))));
+    input << Frame(JsonRpcRequest(6, "shutdown", JsonValue(jsonxx::Null{})));
+    input << Frame(JsonRpcNotification("exit", JsonValue(JsonObject({}))));
     std::istringstream protocolInput(input.str());
     std::ostringstream protocolOutput;
     REQUIRE(RunAngelScriptLsp(protocolInput, protocolOutput) == 0);
@@ -1075,7 +1638,7 @@ TEST_CASE("AngelScript LSP selection ranges preserve bounds", "[angelscript][lsp
     const auto afterEmojiSelection = ResponseArray(output, 8);
     REQUIRE(afterEmojiSelection.size() == 1);
     const auto afterEmojiRange = afterEmojiSelection.get<jsonxx::Object>(0).get<jsonxx::Object>("range");
-    const auto utf16EmojiPosition = std::pair<int, int>{0, 5};
+    constexpr auto utf16EmojiPosition = std::pair{0, 5};
     CHECK(readPosition(afterEmojiRange.get<jsonxx::Object>("start")) == utf16EmojiPosition);
     CHECK(readPosition(afterEmojiRange.get<jsonxx::Object>("end")) == utf16EmojiPosition);
 
@@ -1193,7 +1756,7 @@ TEST_CASE("AngelScript engine parser improves declaration symbols with lexical f
         uri + "\",\"version\":3},\"contentChanges\":[{\"text\":\"" + JsonEscape(incomplete) + "\"}]}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"" +
         uri + "\"}}}");
-    const auto usageColumn = std::string("void unfinished() { int localValue; ").size();
+    constexpr auto usageColumn = std::string("void unfinished() { int localValue; ").size();
     for (const auto& [id, method]: std::vector<std::pair<int, std::string>>{
              {5, "completion"}, {6, "hover"}, {7, "definition"}}) {
         input << Frame("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
@@ -1398,6 +1961,7 @@ TEST_CASE("AngelScript LSP clears edit diagnostics after correction", "[angelscr
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
         uri + "\",\"version\":1,\"text\":\"void use() { int x; x = int; }\\n\"}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"use\"}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"" +
         uri + "\",\"version\":2},\"contentChanges\":[{\"text\":\"void use() { int x; x = 1; }\\n\"}]}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}");
@@ -2804,7 +3368,6 @@ TEST_CASE("AngelScript LSP converts UTF-8 columns and clears closed diagnostics"
     REQUIRE(output.find("\"message\":\"Expected '('") != std::string::npos);
     REQUIRE(output.find("\"start\":{\"line\":0,\"character\":" + std::to_string(expectedCharacter) + "}") != std::string::npos);
     REQUIRE(output.find("\"uri\":\"" + uri + "\",\"diagnostics\":[]") != std::string::npos);
-    REQUIRE(output.find("\"version\":2,\"diagnostics\":[]") != std::string::npos);
     std::filesystem::remove_all(root);
 }
 
@@ -3217,6 +3780,7 @@ TEST_CASE("AngelScript LSP clears diagnostics for removed module files", "[angel
     input << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
         FileUri(root) + "\",\"initializationOptions\":{\"apiDirectories\":[],\"modules\":[{\"name\":\"old\",\"path\":\"old\"}]}}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"broken\"}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":{\"coppercubeAngelScript\":{\"apiDirectories\":[],\"modules\":[{\"name\":\"new\",\"path\":\"new\"}]}}}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
@@ -3322,10 +3886,13 @@ TEST_CASE("AngelScript LSP applies native API type flags", "[angelscript][lsp]")
     const auto root = UniqueTempPath("coppercube-angelscript-lsp-flags-");
     const auto api = root / "api";
     const auto scripts = root / "scripts";
+    const auto invalidScripts = root / "invalid";
     const auto apiPath = api / "flags.predefined";
     const auto sourcePath = scripts / "main.as";
+    const auto scopedHandlePath = invalidScripts / "scoped.as";
     std::filesystem::create_directories(api);
     std::filesystem::create_directories(scripts);
+    std::filesystem::create_directories(invalidScripts);
     {
         std::ofstream declarations(apiPath);
         declarations << "[as_value]\n"
@@ -3336,19 +3903,42 @@ TEST_CASE("AngelScript LSP applies native API type flags", "[angelscript][lsp]")
                         "}\n"
                         "[as_nohandle]\n"
                         "class LspResource {\n"
+                        "}\n"
+                        "[as_value]\n"
+                        "[as_ashandle]\n"
+                        "class LspValueHandle {\n"
+                        "    LspValueHandle();\n"
+                        "    LspValueHandle(int value);\n"
+                        "    ~LspValueHandle();\n"
+                        "}\n"
+                        "[as_scoped]\n"
+                        "class LspScoped {\n"
+                        "    LspScoped();\n"
+                        "}\n"
+                        "[as_implicit_handle]\n"
+                        "class LspImplicitHandle {\n"
+                        "}\n"
+                        "[as_gc]\n"
+                        "class LspGarbageCollected {\n"
                         "}\n";
         std::ofstream source(sourcePath);
-        source << "void use() {}\n";
+        source << "void use(LspValueHandle@ valueHandle) {\n"
+                  "    LspImplicitHandle implicitHandle = null;\n"
+                  "    LspScoped scoped;\n"
+                  "    LspGarbageCollected@ gc = null;\n"
+                  "}\n";
+        std::ofstream scopedHandleSource(scopedHandlePath);
+        scopedHandleSource << "void invalidScopedHandle(LspScoped@ value) {}\n";
     }
 
     const auto uri = FileUri(sourcePath);
     std::ostringstream input;
     input << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
         FileUri(root) + "\",\"initializationOptions\":{\"apiDirectories\":[\"" +
-        JsonEscape(api.generic_string()) + "\"]}}}");
+        JsonEscape(api.generic_string()) + "\"],\"modules\":[{\"name\":\"flags\",\"path\":\"scripts\"},{\"name\":\"scoped-handles\",\"path\":\"invalid\"}]}}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\",\"languageId\":\"angelscript\",\"version\":1,\"text\":\"void use() {}\\n\"}}}");
+        uri + "\",\"languageId\":\"angelscript\",\"version\":1,\"text\":\"void use(LspValueHandle@ valueHandle) {\\n    LspImplicitHandle implicitHandle = null;\\n    LspScoped scoped;\\n    LspGarbageCollected@ gc = null;\\n}\\n\"}}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"LspVector\"}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"LspResource\"}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}");
@@ -3362,6 +3952,9 @@ TEST_CASE("AngelScript LSP applies native API type flags", "[angelscript][lsp]")
     REQUIRE(output.find("\"id\":3") != std::string::npos);
     REQUIRE(output.find("RegisterObjectMethod") == std::string::npos);
     REQUIRE(output.find("asINVALID_DECLARATION") == std::string::npos);
+    REQUIRE(output.find("Native API registration failed") == std::string::npos);
+    REQUIRE(output.find("AngelScript module 'flags' compiled successfully") != std::string::npos);
+    REQUIRE(output.find("AngelScript module 'scoped-handles' failed to compile") != std::string::npos);
     std::filesystem::remove_all(root);
 }
 
@@ -3595,7 +4188,8 @@ TEST_CASE("AngelScript LSP worker provides hover details for script declarations
     };
     std::ostringstream input;
     input << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
-        FileUri(root) + "\",\"initializationOptions\":{\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+        FileUri(root) + "\",\"capabilities\":{\"textDocument\":{\"hover\":{\"contentFormat\":[\"markdown\"]}}},"
+        "\"initializationOptions\":{\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
         uri + "\",\"languageId\":\"angelscript\",\"version\":1,\"text\":\"" + JsonEscape(source) + "\"}}}");
@@ -4828,6 +5422,8 @@ TEST_CASE("AngelScript analysis preserves callable metadata through JSON", "[ang
     CHECK(typedResult.modules[1].name == "broken");
     CHECK_FALSE(typedResult.modules[1].success);
     CHECK_FALSE(typedResult.modules[1].diagnostics.empty());
+    CHECK(typedResult.error == "Module 'broken' failed.");
+    CHECK_FALSE(typedResult.modules[1].diagnostics.front().empty());
 
     const auto function = std::ranges::find_if(typedResult.symbols,
         [](const AnalysisSymbol& symbol) { return symbol.name == "add" && symbol.kind == "function"; });
@@ -4888,8 +5484,8 @@ TEST_CASE("AngelScript result serializer preserves the complete compact wire for
 
     result.conversions.push_back({"convert.as", 4294967297ull, "int", "float"});
     result.nativeApiFiles.push_back("api\".asapi");
-    result.modules.push_back({"game", true, 0, {"scripts/main.as"}, {}});
-    result.modules.push_back({"broken", false, 1, {}, {"missing"}});
+    result.modules.push_back({"game", true, 0, {"scripts/\"main\n.as"}, {}});
+    result.modules.push_back({"broken", false, 1, {}, {"missing\t"}});
     result.status = "error";
     result.error = "failed\n\"";
     result.engineReady = true;
@@ -4902,9 +5498,9 @@ TEST_CASE("AngelScript result serializer preserves the complete compact wire for
         "\"locals\":[{\"name\":\"local\",\"type\":\"int\"}],\"parameters\":[{\"type\":\"float\",\"name\":\"value\","
         "\"defaultArgument\":\"1\\\"x\",\"flags\":5}]}],\"conversions\":[{\"path\":\"convert.as\",\"offset\":4294967297,"
         "\"sourceType\":\"int\",\"targetType\":\"float\"}],\"nativeApiFiles\":[\"api\\\".asapi\"],"
-        "\"modules\":[{\"name\":\"game\",\"success\":true,\"diagnosticCount\":0,\"sources\":[\"scripts/main.as\"],"
+        "\"modules\":[{\"name\":\"game\",\"success\":true,\"diagnosticCount\":0,\"sources\":[\"scripts/\\\"main\\n.as\"],"
         "\"diagnostics\":[]},{\"name\":\"broken\",\"success\":false,\"diagnosticCount\":1,\"sources\":[],"
-        "\"diagnostics\":[\"missing\"]}],\"status\":\"error\",\"error\":\"failed\\n\\\"\",\"engineReady\":true}";
+        "\"diagnostics\":[\"missing\\t\"]}],\"status\":\"error\",\"error\":\"failed\\n\\\"\",\"engineReady\":true}";
     CHECK(SerializeAnalysisResult(result) == expected);
 }
 
@@ -4993,6 +5589,55 @@ TEST_CASE("AngelScript worker shares source discovery while preserving root poli
     CHECK(std::any_of(result.symbols.begin(), result.symbols.end(), [](const AnalysisSymbol& symbol) {
         return symbol.name == "nativeAmount" && symbol.kind == "function" && symbol.nativeApi;
     }));
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript worker reuses engine state until native API sources change", "[angelscript][worker][analysis]")
+{
+    const auto root = UniqueTempPath("coppercube-angelscript-engine-reuse-");
+    const auto api = root / "api";
+    const auto scripts = root / "scripts";
+    std::filesystem::create_directories(api);
+    std::filesystem::create_directories(scripts);
+    const auto apiPath = api / "native.asapi";
+    const auto scriptPath = scripts / "main.as";
+    {
+        std::ofstream file(apiPath, std::ios::binary);
+        file << "int nativeBeforeChange();\n";
+    }
+    {
+        std::ofstream file(scriptPath, std::ios::binary);
+        file << "int useNative() { return nativeAfterChange(); }\n";
+    }
+
+    AnalysisRequest request;
+    request.root = root.string();
+    request.apiDirectoriesProvided = true;
+    request.apiDirectories.push_back("api");
+    request.modules.push_back({"game", {"scripts"}, {}});
+
+    AnalysisEngine engine;
+    const auto beforeChange = AnalyzeAngelScriptRequest(request, &engine);
+    REQUIRE(beforeChange.engineReady);
+    REQUIRE(beforeChange.modules.size() == 1);
+    CHECK_FALSE(beforeChange.modules.front().success);
+
+    {
+        std::ofstream file(apiPath, std::ios::binary | std::ios::trunc);
+        file << "int nativeAfterChange();\n";
+    }
+    const auto afterChange = AnalyzeAngelScriptRequest(request, &engine);
+    REQUIRE(afterChange.engineReady);
+    REQUIRE(afterChange.modules.size() == 1);
+    CHECK(afterChange.modules.front().success);
+    CHECK(std::any_of(afterChange.symbols.begin(), afterChange.symbols.end(), [](const AnalysisSymbol& symbol) {
+        return symbol.name == "nativeAfterChange" && symbol.nativeApi;
+    }));
+
+    const auto repeated = AnalyzeAngelScriptRequest(request, &engine);
+    REQUIRE(repeated.engineReady);
+    REQUIRE(repeated.modules.size() == 1);
+    CHECK(repeated.modules.front().success);
     std::filesystem::remove_all(root);
 }
 
@@ -5225,8 +5870,6 @@ TEST_CASE("AngelScript LSP references and rename follow semantic identity", "[an
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
         mainUri + "\",\"languageId\":\"angelscript\",\"version\":1,\"text\":\"" + JsonEscape(mainSource) + "\"}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        otherUri + "\",\"languageId\":\"angelscript\",\"version\":1,\"text\":\"" + JsonEscape(otherSource) + "\"}}}");
 
     const auto outerLocal = mainSource.find("    local++;");
     const auto outerLocalDeclarationStart = mainSource.find("int local = 1");
@@ -5291,6 +5934,8 @@ TEST_CASE("AngelScript LSP references and rename follow semantic identity", "[an
     input << requestPosition(13, "textDocument/references", mainUri, shiftedOuterLocalUseLine,
                              shiftedOuterLocalUseCharacter,
                              ",\"context\":{\"includeDeclaration\":true}");
+    input << requestPosition(15, "textDocument/rename", mainUri, shiftedSharedLine, shiftedSharedCharacter,
+                             ",\"newName\":\"renamedShared\"");
     input << Frame("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"shutdown\",\"params\":null}");
 
     std::istringstream requests(input.str());
@@ -5330,6 +5975,9 @@ TEST_CASE("AngelScript LSP references and rename follow semantic identity", "[an
     CHECK(FindResponse(output.str(), 11).has<jsonxx::Null>("result"));
     CHECK(ResponseArray(output.str(), 12).size() == 3);
     CHECK(ResponseArray(output.str(), 13).size() == 3);
+    const auto closedFileRename = FindResponse(output.str(), 15).get<jsonxx::Object>("result").get<jsonxx::Object>("changes");
+    REQUIRE(closedFileRename.has<jsonxx::Array>(otherUri));
+    CHECK(closedFileRename.get<jsonxx::Array>(otherUri).size() == 1);
     std::filesystem::remove_all(root);
 }
 
@@ -5622,16 +6270,21 @@ TEST_CASE("AngelScript diagnostics follow save configuration and close", "[angel
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
         uri + "\",\"languageId\":\"angelscript\",\"version\":1,\"text\":\"" + JsonEscape(invalidSource) + "\"}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"use\"}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"" +
         uri + "\",\"version\":2},\"contentChanges\":[{\"text\":\"" + JsonEscape(validSource) + "\"}]}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"use\"}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"" +
         uri + "\",\"version\":3},\"contentChanges\":[{\"text\":\"" + JsonEscape(invalidSource) + "\"}]}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"use\"}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":{"
         "\"coppercubeAngelScript\":{\"enableDiagnostics\":false}}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"use\"}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":{"
         "\"coppercubeAngelScript\":{\"enableDiagnostics\":true}}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"use\"}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"}}}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}");
     input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
@@ -6027,19 +6680,36 @@ TEST_CASE("AngelScript lifecycle rejects invalid requests and handles abnormal e
     std::filesystem::create_directories(scripts);
     std::ofstream(sourcePath, std::ios::binary).close();
     const auto uri = FileUri(sourcePath);
-    const std::string initialize = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" +
-        FileUri(root) + "\",\"initializationOptions\":{\"apiDirectories\":[],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}";
+    const auto initializeParams = JsonObject({
+        {"rootUri", JsonValue(FileUri(root))},
+        {"initializationOptions", JsonValue(JsonObject({
+            {"apiDirectories", JsonValue(JsonArray({}))},
+            {"modules", JsonValue(JsonArray({JsonValue(JsonObject({
+                {"name", JsonValue("game")},
+                {"path", JsonValue("scripts")}
+            }))}))}
+        }))}
+    });
+    const auto initialize = JsonRpcRequest(2, "initialize", JsonValue(initializeParams)).json();
     std::ostringstream input;
     input << Frame("{invalid");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{}}");
+    input << Frame(JsonRpcRequest(1, "textDocument/hover", JsonValue(JsonObject({}))));
     input << "content-length: " << initialize.size() << "\r\nX-Test: frame-boundary\r\n\r\n" << initialize;
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"custom/notImplemented\",\"params\":{}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"anything\"}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
-        uri + "\",\"version\":1,\"text\":\"void broken() { int value = ; }\"}}}");
-    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    input << Frame(JsonRpcRequest(3, "initialize", JsonValue(JsonObject({}))));
+    input << Frame(JsonRpcRequest(4, "custom/notImplemented", JsonValue(JsonObject({}))));
+    input << Frame(JsonRpcRequest(5, "shutdown", JsonValue(jsonxx::Null{})));
+    input << Frame(JsonRpcRequest(6, "workspace/symbol", JsonValue(JsonObject({
+        {"query", JsonValue("anything")}
+    }))));
+    const auto brokenDocument = JsonObject({
+        {"uri", JsonValue(uri)},
+        {"version", JsonValue(1)},
+        {"text", JsonValue("void broken() { int value = ; }")}
+    });
+    input << Frame(JsonRpcNotification("textDocument/didOpen", JsonValue(JsonObject({
+        {"textDocument", JsonValue(brokenDocument)}
+    }))));
+    input << Frame(JsonRpcNotification("exit", JsonValue(JsonObject({}))));
 
     std::istringstream protocolInput(input.str());
     std::ostringstream protocolOutput;
@@ -6055,12 +6725,1054 @@ TEST_CASE("AngelScript lifecycle rejects invalid requests and handles abnormal e
     CHECK(output.find("\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + uri + "\"") ==
         std::string::npos);
 
-    std::istringstream earlyExit(Frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") +
-        Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"));
+    std::istringstream earlyExit(Frame(JsonRpcRequest(1, "initialize", JsonValue(JsonObject({})))) +
+        Frame(JsonRpcNotification("exit", JsonValue(JsonObject({})))));
     std::ostringstream earlyOutput;
     CHECK(RunAngelScriptLsp(earlyExit, earlyOutput) != 0);
     std::istringstream truncated("Content-Length: 20\r\n\r\n{}");
     std::ostringstream truncatedOutput;
     CHECK(RunAngelScriptLsp(truncated, truncatedOutput) != 0);
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript analysis engine re-registers changed native API sources", "[angelscript][worker]")
+{
+    const auto root = UniqueTempPath("coppercube-angelscript-engine-reuse-");
+    const auto apiDirectory = root / "api";
+    std::filesystem::create_directories(apiDirectory);
+    const auto apiFile = apiDirectory / "native.asapi";
+    {
+        std::ofstream file(apiFile, std::ios::binary);
+        file << "void FirstNativeApi();\n";
+    }
+
+    AnalysisRequest request;
+    request.root = root.string();
+    request.apiDirectoriesProvided = true;
+    request.apiDirectories = {"api"};
+    AnalysisEngine engine;
+    const auto firstResult = AnalyzeAngelScriptRequest(request, &engine);
+    REQUIRE(firstResult.status == "ok");
+    CHECK(std::ranges::any_of(firstResult.symbols, [](const auto& symbol) {
+        return symbol.name == "FirstNativeApi";
+    }));
+
+    {
+        std::ofstream file(apiFile, std::ios::binary | std::ios::trunc);
+        file << "void SecondNativeApi();\n";
+    }
+    const auto secondResult = AnalyzeAngelScriptRequest(request, &engine);
+    REQUIRE(secondResult.status == "ok");
+    CHECK(std::ranges::none_of(secondResult.symbols, [](const auto& symbol) {
+        return symbol.name == "FirstNativeApi";
+    }));
+    CHECK(std::ranges::any_of(secondResult.symbols, [](const auto& symbol) {
+        return symbol.name == "SecondNativeApi";
+    }));
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript LSP resolves chained calls and inherited symbols",
+          "[angelscript][lsp][resolution]")
+{
+    const auto root = UniqueTempPath("coppercube-angelscript-lsp-bytecode-resolution-");
+    const auto scripts = root / "scripts";
+    const auto sourcePath = scripts / "main.as";
+    std::filesystem::create_directories(scripts);
+    const std::string source =
+        "class Base { int value; }\n"
+        "class Derived : Base {}\n"
+        "class B { void run() {} }\n"
+        "class C { void run() {} }\n"
+        "B makeB() { return B(); }\n"
+        "void pick(int value) {}\n"
+        "void pick(float value) {}\n"
+        "void pick(int left, int right) {}\n"
+        "void use() {\n"
+        "    makeB().run();\n"
+        "    pick(1);\n"
+        "    pick(1.0f);\n"
+        "    pick(1, 2);\n"
+        "    Derived derived;\n"
+        "    derived.value++;\n"
+        "    counter++;\n"
+        "}\n"
+        "int counter;\n";
+    {
+        std::ofstream file(sourcePath, std::ios::binary);
+        file << source;
+    }
+    const auto uri = FileUri(sourcePath);
+    const auto positionAt = [&](const std::size_t offset) {
+        const auto line = static_cast<std::size_t>(std::count(source.begin(), source.begin() + offset, '\n'));
+        const auto lineStart = source.rfind('\n', offset);
+        return std::pair{line, offset - (lineStart == std::string::npos ? 0 : lineStart + 1)};
+    };
+    const auto chainedCall = source.find("makeB().run") + std::string("makeB().").size();
+    const auto oneArgumentCall = source.find("pick(1)", source.find("void use"));
+    const auto floatArgumentCall = source.find("pick(1.0f)");
+    const auto twoArgumentCall = source.find("pick(1, 2)");
+    const auto inheritedField = source.find("derived.value") + std::string("derived.").size();
+    const auto globalUse = source.find("counter++");
+    REQUIRE(chainedCall != std::string::npos);
+    REQUIRE(oneArgumentCall != std::string::npos);
+    REQUIRE(floatArgumentCall != std::string::npos);
+    REQUIRE(twoArgumentCall != std::string::npos);
+    REQUIRE(inheritedField != std::string::npos);
+    REQUIRE(globalUse != std::string::npos);
+    const auto [chainedLine, chainedCharacter] = positionAt(chainedCall);
+    const auto [oneArgumentLine, oneArgumentCharacter] = positionAt(oneArgumentCall);
+    const auto [floatArgumentLine, floatArgumentCharacter] = positionAt(floatArgumentCall);
+    const auto [twoArgumentLine, twoArgumentCharacter] = positionAt(twoArgumentCall);
+    const auto [inheritedLine, inheritedCharacter] = positionAt(inheritedField);
+    const auto [globalLine, globalCharacter] = positionAt(globalUse);
+
+    std::ostringstream input;
+    input << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
+        FileUri(root) + "\",\"initializationOptions\":{\"apiDirectories\":[],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\",\"version\":1,\"text\":\"" + JsonEscape(source) + "\"}}}");
+    const auto request = [&](const int id, const std::string& method, const std::size_t line,
+                             const std::size_t character, const std::string& extra = {}) {
+        return Frame("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) + ",\"method\":\"" + method +
+            "\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"},\"position\":{\"line\":" +
+            std::to_string(line) + ",\"character\":" + std::to_string(character) + "}" + extra + "}}");
+    };
+    input << request(2, "textDocument/definition", chainedLine, chainedCharacter);
+    input << request(3, "textDocument/references", chainedLine, chainedCharacter,
+                     ",\"context\":{\"includeDeclaration\":true}");
+    input << request(4, "textDocument/definition", oneArgumentLine, oneArgumentCharacter);
+    input << request(5, "textDocument/references", oneArgumentLine, oneArgumentCharacter,
+                     ",\"context\":{\"includeDeclaration\":true}");
+    input << request(6, "textDocument/definition", floatArgumentLine, floatArgumentCharacter);
+    input << request(7, "textDocument/references", floatArgumentLine, floatArgumentCharacter,
+                     ",\"context\":{\"includeDeclaration\":true}");
+    input << request(8, "textDocument/definition", twoArgumentLine, twoArgumentCharacter);
+    input << request(9, "textDocument/references", twoArgumentLine, twoArgumentCharacter,
+                     ",\"context\":{\"includeDeclaration\":true}");
+    input << request(10, "textDocument/definition", inheritedLine, inheritedCharacter);
+    input << request(11, "textDocument/rename", inheritedLine, inheritedCharacter,
+                     ",\"newName\":\"renamedValue\"");
+    input << request(12, "textDocument/hover", chainedLine, chainedCharacter);
+    input << request(13, "textDocument/definition", globalLine, globalCharacter);
+    input << request(14, "textDocument/references", globalLine, globalCharacter,
+                     ",\"context\":{\"includeDeclaration\":true}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"shutdown\",\"params\":null}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+
+    std::istringstream requests(input.str());
+    std::ostringstream output;
+    REQUIRE(RunAngelScriptLsp(requests, output) == 0);
+
+    const auto checkDefinition = [&](const int id, const int expectedLine, const int nameLength) {
+        const auto definitions = ResponseArray(output.str(), id);
+        REQUIRE(definitions.size() == 1);
+        const auto range = definitions.get<jsonxx::Object>(0).get<jsonxx::Object>("range");
+        const auto start = range.get<jsonxx::Object>("start");
+        const auto end = range.get<jsonxx::Object>("end");
+        CHECK(start.get<jsonxx::Number>("line") == expectedLine);
+        CHECK(end.get<jsonxx::Number>("character") - start.get<jsonxx::Number>("character") == nameLength);
+    };
+    checkDefinition(2, 2, 3);
+    checkDefinition(4, 5, 4);
+    checkDefinition(6, 6, 4);
+    checkDefinition(8, 7, 4);
+    checkDefinition(10, 0, 5);
+    checkDefinition(13, 17, 7);
+    const auto hasReferenceAt = [&](const int id, const std::size_t line) {
+        const auto references = ResponseArray(output.str(), id);
+        for (unsigned int index = 0; index < references.size(); ++index) {
+            const auto range = references.get<jsonxx::Object>(index).get<jsonxx::Object>("range");
+            if (range.get<jsonxx::Object>("start").get<jsonxx::Number>("line") == line) return true;
+        }
+        return false;
+    };
+    CHECK(ResponseArray(output.str(), 3).size() == 2);
+    CHECK(hasReferenceAt(3, 2));
+    CHECK(hasReferenceAt(3, chainedLine));
+    CHECK_FALSE(hasReferenceAt(3, 3));
+    CHECK(ResponseArray(output.str(), 5).size() == 2);
+    CHECK(hasReferenceAt(5, 5));
+    CHECK(hasReferenceAt(5, oneArgumentLine));
+    CHECK_FALSE(hasReferenceAt(5, floatArgumentLine));
+    CHECK_FALSE(hasReferenceAt(5, twoArgumentLine));
+    CHECK(ResponseArray(output.str(), 7).size() == 2);
+    CHECK(hasReferenceAt(7, 6));
+    CHECK(hasReferenceAt(7, floatArgumentLine));
+    CHECK_FALSE(hasReferenceAt(7, oneArgumentLine));
+    CHECK_FALSE(hasReferenceAt(7, twoArgumentLine));
+    CHECK(ResponseArray(output.str(), 9).size() == 2);
+    CHECK(hasReferenceAt(9, 7));
+    CHECK(hasReferenceAt(9, twoArgumentLine));
+    CHECK_FALSE(hasReferenceAt(9, oneArgumentLine));
+    CHECK_FALSE(hasReferenceAt(9, floatArgumentLine));
+    CHECK(ResponseArray(output.str(), 14).size() == 2);
+    CHECK(hasReferenceAt(14, globalLine));
+    CHECK(hasReferenceAt(14, 17));
+    const auto renamed = FindResponse(output.str(), 11).get<jsonxx::Object>("result").get<jsonxx::Object>("changes");
+    REQUIRE(renamed.has<jsonxx::Array>(uri));
+    CHECK(renamed.get<jsonxx::Array>(uri).size() == 2);
+    const auto hoverContents = FindResponse(output.str(), 12).get<jsonxx::Object>("result")
+                                   .get<jsonxx::Object>("contents").get<jsonxx::String>("value");
+    CHECK(hoverContents.find("B::run") != std::string::npos);
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript LSP cancels waiting requests and flushes debounced diagnostics", "[angelscript][lsp][protocol]")
+{
+    const auto root = UniqueTempPath("coppercube-angelscript-analysis-cancel-");
+    const auto scripts = root / "scripts";
+    const auto sourcePath = scripts / "main.as";
+    std::filesystem::create_directories(scripts);
+    std::ofstream(sourcePath, std::ios::binary) << "void test() {}\n";
+    const auto uri = FileUri(sourcePath);
+
+    std::ostringstream cancellationInput;
+    cancellationInput << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
+        FileUri(root) + "\",\"initializationOptions\":{\"analysisDebounceMs\":3000,\"apiDirectories\":[],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+    cancellationInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    cancellationInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\",\"version\":1,\"text\":\"void test() {}\\n\"}}}");
+    cancellationInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\",\"version\":2},\"contentChanges\":[{\"text\":\"void test() { int value = 1; }\\n\"}]}}");
+    cancellationInput << Frame("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"test\"}}");
+    cancellationInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":7}}");
+    cancellationInput << Frame("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"shutdown\",\"params\":null}");
+    cancellationInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    std::istringstream cancellationProtocolInput(cancellationInput.str());
+    std::ostringstream cancellationProtocolOutput;
+    CHECK(RunAngelScriptLsp(cancellationProtocolInput, cancellationProtocolOutput) == 0);
+    const auto cancellationResponse = FindResponse(cancellationProtocolOutput.str(), 7);
+    CHECK(cancellationResponse.get<jsonxx::Object>("error").get<jsonxx::Number>("code") == -32800);
+
+    std::ostringstream debounceInput;
+    debounceInput << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
+        FileUri(root) + "\",\"initializationOptions\":{\"analysisDebounceMs\":3000,\"apiDirectories\":[],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+    debounceInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    debounceInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\",\"version\":1,\"text\":\"void test() {}\\n\"}}}");
+    debounceInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\",\"version\":2},\"contentChanges\":[{\"text\":\"void broken() { int value = ; }\\n\"}]}}");
+    debounceInput << Frame("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\",\"params\":null}");
+    debounceInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    std::istringstream debounceProtocolInput(debounceInput.str());
+    std::ostringstream debounceProtocolOutput;
+    CHECK(RunAngelScriptLsp(debounceProtocolInput, debounceProtocolOutput) == 0);
+    const auto output = debounceProtocolOutput.str();
+    const auto lastDiagnostics = output.rfind("\"method\":\"textDocument/publishDiagnostics\"");
+    REQUIRE(lastDiagnostics != std::string::npos);
+    const auto diagnosticArray = output.find("\"diagnostics\":[", lastDiagnostics);
+    REQUIRE(diagnosticArray != std::string::npos);
+    CHECK(output[diagnosticArray + std::string("\"diagnostics\":[").size()] != ']');
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript LSP coalesces startup analysis without auto-change",
+          "[angelscript][lsp][protocol]")
+{
+    const auto root = UniqueTempPath("coppercube-angelscript-startup-coalescing-");
+    const auto scripts = root / "scripts";
+    std::filesystem::create_directories(scripts);
+    std::vector<std::pair<std::filesystem::path, std::string>> documents;
+    for (int index = 0; index < 3; ++index) {
+        const auto path = scripts / ("restored" + std::to_string(index) + ".as");
+        std::ofstream(path, std::ios::binary) << "void restored() {}\n";
+        documents.emplace_back(path, FileUri(path));
+    }
+
+    std::ostringstream input;
+    input << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
+        FileUri(root) + "\",\"initializationOptions\":{\"analyzeOnChange\":false,\"analysisDebounceMs\":3000,"
+        "\"apiDirectories\":[],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    for (const auto &[path, uri] : documents) {
+        static_cast<void>(path);
+        input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
+            uri + "\",\"languageId\":\"angelscript\",\"version\":1,\"text\":\"void broken() { int value = ; }\\n\"}}}");
+    }
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+
+    std::istringstream protocolInput(input.str());
+    std::ostringstream protocolOutput;
+    REQUIRE(RunAngelScriptLsp(protocolInput, protocolOutput) == 0);
+    const auto output = protocolOutput.str();
+    for (const auto &[path, uri] : documents) {
+        static_cast<void>(path);
+        const auto notification = "\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" +
+                                  JsonEscape(uri) + "\"";
+        std::size_t count = 0;
+        for (auto position = output.find(notification); position != std::string::npos;
+             position = output.find(notification, position + notification.size()))
+            ++count;
+        CHECK(count == 1);
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript LSP handles semantic tokens and symbol lookup on a large document",
+          "[angelscript][lsp][semantic-tokens]")
+{
+    const auto root = UniqueTempPath("coppercube-angelscript-large-semantic-document-");
+    const auto scripts = root / "scripts";
+    const auto sourcePath = scripts / "main.as";
+    std::filesystem::create_directories(scripts);
+    std::ofstream(sourcePath, std::ios::binary) << "";
+    std::string source;
+    constexpr int symbolCount = 600;
+    for (int index = 0; index < symbolCount; ++index)
+        source += "int generatedValue" + std::to_string(index) + ";\n";
+    const auto uri = FileUri(sourcePath);
+
+    std::ostringstream input;
+    input << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
+        FileUri(root) + "\",\"initializationOptions\":{\"analyzeOnChange\":false,\"apiDirectories\":[],"
+        "\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\",\"languageId\":\"angelscript\",\"version\":1,\"text\":\"" + JsonEscape(source) + "\"}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\"}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"generatedValue599\"}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+
+    std::istringstream protocolInput(input.str());
+    std::ostringstream protocolOutput;
+    REQUIRE(RunAngelScriptLsp(protocolInput, protocolOutput) == 0);
+    const auto output = protocolOutput.str();
+    const auto tokens = ReadSemanticTokens(output, 2);
+    CHECK(tokens.size() >= symbolCount);
+    const auto symbols = ResponseArray(output, 3);
+    REQUIRE(symbols.size() == 1);
+    CHECK(symbols.get<jsonxx::Object>(0).get<jsonxx::String>("name") == "generatedValue599");
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript LSP exposes standard editor features over the protocol", "[angelscript][lsp][features]")
+{
+    const auto root = UniqueTempPath("angelscript-lsp-standard-features-");
+    const auto api = root / "api";
+    const auto scripts = root / "scripts";
+    const auto sourcePath = scripts / "main.as";
+    const auto includePath = scripts / "extra.as";
+    std::filesystem::create_directories(api);
+    std::filesystem::create_directories(scripts);
+    std::ofstream(api / "as.predefined", std::ios::binary) << "[as_value]\nvoid nativeFunction(int value);\n";
+    std::ofstream(includePath, std::ios::binary) << "void includedFunction() {}\n";
+    const std::string source =
+        "#include \"extra.as\"\n"
+        "interface IRunner { void run(); }\n"
+        "class Runner : IRunner { void run() {} }\n"
+        "int target(int input) { return input; }\n"
+        "void caller(){\n"
+        "int value=1;\n"
+        "target(value);\n"
+        "nativeFunction(value);\n"
+        "float converted = value;\n"
+        "float compound = value + 1;\n"
+        "}\n";
+    std::ofstream(sourcePath, std::ios::binary) << source;
+    const auto uri = FileUri(sourcePath);
+    const auto quoted = [](const std::string &value) { return "\"" + JsonEscape(value) + "\""; };
+    const auto positionAt = [&](const std::size_t offset) {
+        const auto line = static_cast<std::size_t>(std::count(source.begin(), source.begin() + offset, '\n'));
+        const auto lineStart = source.rfind('\n', offset == 0 ? 0 : offset - 1);
+        return std::pair{line, offset - (lineStart == std::string::npos ? 0 : lineStart + 1)};
+    };
+    const auto requestPosition = [&](const int id, const std::string &method, const std::size_t offset) {
+        const auto [line, character] = positionAt(offset);
+        return Frame("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) + ",\"method\":" +
+                     quoted(method) + ",\"params\":{\"textDocument\":{\"uri\":" + quoted(uri) +
+                     "},\"position\":{\"line\":" + std::to_string(line) + ",\"character\":" +
+                     std::to_string(character) + "}}}");
+    };
+
+    const auto valueUse = source.find("target(value)") + std::string("target(").size();
+    const auto runnerDeclaration = source.find("class Runner") + std::string("class ").size();
+    const auto interfaceMethod = source.find("run();");
+    const auto targetDeclaration = source.find("int target") + std::string("int ").size();
+    const auto callerDeclaration = source.find("void caller") + std::string("void ").size();
+    const auto targetCall = source.find("target(value)");
+    const auto nativeCall = source.find("nativeFunction(value)");
+    REQUIRE(valueUse != std::string::npos);
+    REQUIRE(runnerDeclaration != std::string::npos);
+    REQUIRE(interfaceMethod != std::string::npos);
+    REQUIRE(targetDeclaration != std::string::npos);
+    REQUIRE(callerDeclaration != std::string::npos);
+    REQUIRE(targetCall != std::string::npos);
+    REQUIRE(nativeCall != std::string::npos);
+
+    const auto [targetRow, targetColumn] = positionAt(targetDeclaration);
+    const auto [callerRow, callerColumn] = positionAt(callerDeclaration);
+    const auto sourcePathJson = quoted(sourcePath.string());
+    std::ostringstream input;
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///unused-root\","
+                   "\"workspaceFolders\":[{\"uri\":" + quoted(FileUri(root)) + ",\"name\":\"workspace\"}],"
+                   "\"initializationOptions\":{\"apiDirectories\":[\"api\"],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" +
+                   quoted(uri) + ",\"languageId\":\"angelscript\",\"version\":1,\"text\":" +
+                   quoted(source) + "}}}");
+    input << requestPosition(2, "textDocument/prepareRename", valueUse);
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":" +
+                   quoted(uri) + "},\"options\":{\"tabSize\":2,\"insertSpaces\":true}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/rangeFormatting\",\"params\":{\"textDocument\":{\"uri\":" +
+                   quoted(uri) + "},\"range\":{\"start\":{\"line\":6,\"character\":0},\"end\":{\"line\":6,\"character\":20}},"
+                   "\"options\":{\"tabSize\":2,\"insertSpaces\":true}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":" +
+                   quoted(uri) + "},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":11,\"character\":0}},"
+                   "\"context\":{\"diagnostics\":[]}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/documentLink\",\"params\":{\"textDocument\":{\"uri\":" +
+                   quoted(uri) + "}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/semanticTokens/range\",\"params\":{\"textDocument\":{\"uri\":" +
+                   quoted(uri) + "},\"range\":{\"start\":{\"line\":6,\"character\":0},\"end\":{\"line\":6,\"character\":20}}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":" +
+                   quoted(uri) + "}}}");
+    input << requestPosition(10, "typeHierarchy/prepare", runnerDeclaration);
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"typeHierarchy/supertypes\",\"params\":{\"item\":{\"data\":{\"path\":" +
+                   sourcePathJson + ",\"name\":\"Runner\",\"kind\":\"class\"}}}}");
+    input << requestPosition(12, "textDocument/implementation", interfaceMethod);
+    input << requestPosition(13, "textDocument/prepareCallHierarchy", targetCall);
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"callHierarchy/outgoingCalls\",\"params\":{\"item\":{\"data\":{\"path\":" +
+                   sourcePathJson + ",\"name\":\"caller\",\"kind\":\"function\",\"row\":" +
+                   std::to_string(callerRow + 1) + ",\"column\":" + std::to_string(callerColumn + 1) + "}}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"callHierarchy/incomingCalls\",\"params\":{\"item\":{\"data\":{\"path\":" +
+                   sourcePathJson + ",\"name\":\"target\",\"kind\":\"function\",\"row\":" +
+                   std::to_string(targetRow + 1) + ",\"column\":" + std::to_string(targetColumn + 1) + "}}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"completionItem/resolve\",\"params\":{\"label\":\"resolved\",\"detail\":\"kept\"}}");
+    input << requestPosition(18, "textDocument/prepareRename", nativeCall);
+    const auto [nativeLine, nativeCharacter] = positionAt(nativeCall);
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":" +
+                   quoted(uri) + "},\"position\":{\"line\":" + std::to_string(nativeLine) +
+                   ",\"character\":" + std::to_string(nativeCharacter) + "},\"newName\":\"renamedNative\"}}");
+    input << requestPosition(20, "textDocument/declaration", targetCall);
+    input << requestPosition(21, "textDocument/typeDefinition", runnerDeclaration);
+    const auto editedSource = source + "int extraGlobal;\n";
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":" +
+                   quoted(uri) + ",\"version\":2},\"contentChanges\":[{\"text\":" + quoted(editedSource) + "}]}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/semanticTokens/full/delta\",\"params\":{\"textDocument\":{\"uri\":" +
+                   quoted(uri) + "},\"previousResultId\":\"st-1\"}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"shutdown\",\"params\":null}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+
+    std::istringstream protocolInput(input.str());
+    std::ostringstream protocolOutput;
+    REQUIRE(RunAngelScriptLsp(protocolInput, protocolOutput) == 0);
+    const auto output = protocolOutput.str();
+    INFO(output);
+    const auto capabilities = FindResponse(output, 1).get<jsonxx::Object>("result").get<jsonxx::Object>("capabilities");
+    CHECK(capabilities.has<jsonxx::Object>("renameProvider"));
+    CHECK(capabilities.has<jsonxx::Boolean>("documentFormattingProvider"));
+    CHECK(capabilities.has<jsonxx::Boolean>("documentRangeFormattingProvider"));
+    CHECK(capabilities.has<jsonxx::Object>("codeActionProvider"));
+    CHECK(capabilities.has<jsonxx::Boolean>("callHierarchyProvider"));
+    const auto preparedRename = FindResponse(output, 2).get<jsonxx::Object>("result");
+    CHECK(preparedRename.get<jsonxx::String>("placeholder") == "value");
+    const auto formatted = ResponseArray(output, 3);
+    REQUIRE(formatted.size() >= 3);
+    CHECK(formatted.get<jsonxx::Object>(0).get<jsonxx::String>("newText") == "  ");
+    CHECK(ResponseArray(output, 4).size() == 1);
+    const auto codeActions = ResponseArray(output, 5);
+    REQUIRE(codeActions.size() == 1);
+    CHECK(codeActions.get<jsonxx::Object>(0).get<jsonxx::String>("kind") == "quickfix");
+    CHECK(codeActions.get<jsonxx::Object>(0).get<jsonxx::Object>("edit").json().find(
+              "cast<float>( value)") != std::string::npos);
+    const auto links = ResponseArray(output, 6);
+    REQUIRE(links.size() == 1);
+    const auto link = links.get<jsonxx::Object>(0);
+    CHECK(link.get<jsonxx::String>("target") == FileUri(includePath));
+    const auto linkRange = link.get<jsonxx::Object>("range");
+    const auto linkStart = linkRange.get<jsonxx::Object>("start");
+    const auto linkEnd = linkRange.get<jsonxx::Object>("end");
+    const auto includeStart = source.find("extra.as");
+    CHECK(linkStart.get<jsonxx::Number>("line") == 0);
+    CHECK(linkStart.get<jsonxx::Number>("character") == includeStart);
+    CHECK(linkEnd.get<jsonxx::Number>("line") == 0);
+    CHECK(linkEnd.get<jsonxx::Number>("character") == includeStart + std::string("extra.as").size());
+    CHECK(ReadSemanticTokens(output, 7).size() > 0);
+    CHECK(FindResponse(output, 8).get<jsonxx::Object>("result").has<jsonxx::String>("resultId"));
+    const auto delta = FindResponse(output, 9).get<jsonxx::Object>("result");
+    CHECK(delta.has<jsonxx::Array>("edits"));
+    CHECK(ResponseArray(output, 10).size() == 1);
+    CHECK(ResponseArray(output, 11).size() == 1);
+    CHECK(ResponseArray(output, 12).size() == 1);
+    CHECK(ResponseArray(output, 13).size() == 1);
+    CHECK(ResponseArray(output, 14).size() == 1);
+    CHECK(ResponseArray(output, 15).size() == 1);
+    CHECK(FindResponse(output, 16).get<jsonxx::Object>("result").get<jsonxx::String>("label") == "resolved");
+    CHECK(output.find("\"id\":18,\"result\":null") != std::string::npos);
+    CHECK(output.find("\"id\":19,\"result\":null") != std::string::npos);
+    CHECK(ResponseArray(output, 20).size() == 1);
+    CHECK(ResponseArray(output, 21).size() == 1);
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript LSP enriches completion and hover",
+          "[angelscript][lsp][completion][hover]")
+{
+    const auto root = UniqueTempPath("coppercube-angelscript-completion-hover-quality-");
+    const auto api = root / "api";
+    const auto scripts = root / "scripts";
+    const auto sourcePath = scripts / "main.as";
+    std::filesystem::create_directories(api);
+    std::filesystem::create_directories(scripts);
+    {
+        std::ofstream predefined(api / "as.predefined", std::ios::binary);
+        predefined << "[as_string]\n"
+                      "class string {\n"
+                      "    string& opAssign(const string&in);\n"
+                      "}\n";
+    }
+    const std::string source =
+        "/** Adds two numbers.\n"
+        " * Returns their sum.\n"
+        " */\n"
+        "int add(int left, int right) { return left + right; }\n"
+        "class Base {\n"
+        "    /// Invokes the base implementation.\n"
+        "    void inheritedCall(int amount) {}\n"
+        "}\n"
+        "class Derived : Base {}\n"
+        "void use(Derived@ value) {\n"
+        "    value.inheritedCall(1);\n"
+        "    add(1, 2);\n"
+        "    string literal = \"add\";\n"
+        "    // add in a comment\n"
+        "}\n";
+    std::ofstream(sourcePath, std::ios::binary) << source;
+    const auto uri = FileUri(sourcePath);
+    const auto positionAt = [&](const std::size_t offset) {
+        const auto line = static_cast<std::size_t>(std::count(source.begin(), source.begin() + offset, '\n'));
+        const auto lineStart = source.rfind('\n', offset);
+        return std::pair{line, offset - (lineStart == std::string::npos ? 0 : lineStart + 1)};
+    };
+    const auto inherited = source.find("inheritedCall(1)");
+    const auto addCall = source.find("add(1, 2)");
+    const auto returnKeyword = source.find("return left");
+    const auto stringContent = source.find("\"add\"") + 2;
+    const auto commentContent = source.find("// add") + 5;
+    REQUIRE(inherited != std::string::npos);
+    REQUIRE(addCall != std::string::npos);
+    REQUIRE(returnKeyword != std::string::npos);
+
+    std::ostringstream input;
+    input << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
+        FileUri(root) + "\",\"capabilities\":{\"textDocument\":{\"hover\":{\"contentFormat\":[\"markdown\"]},"
+        "\"completion\":{\"completionItem\":{\"snippetSupport\":true,\"documentationFormat\":[\"markdown\"]}}}},"
+        "\"initializationOptions\":{\"maxCompletionItems\":1,\"apiDirectories\":[\"api\"],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\",\"languageId\":\"angelscript\",\"version\":1,\"text\":\"" + JsonEscape(source) + "\"}}}");
+    const auto request = [&](const int id, const std::string &method, const std::size_t offset) {
+        const auto [line, character] = positionAt(offset);
+        return Frame("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) + ",\"method\":\"" + method +
+            "\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"},\"position\":{\"line\":" +
+            std::to_string(line) + ",\"character\":" + std::to_string(character) + "}}}");
+    };
+    input << request(2, "textDocument/hover", addCall + 1);
+    input << request(3, "textDocument/completion", inherited + std::string("inheritedCall").size());
+    input << request(4, "textDocument/completion", addCall + 3);
+    input << request(5, "textDocument/completion", stringContent);
+    input << request(6, "textDocument/completion", commentContent);
+    input << request(7, "textDocument/completion", source.size());
+    input << request(8, "textDocument/completion", returnKeyword + std::string("return").size());
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\",\"params\":null}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+
+    std::istringstream protocolInput(input.str());
+    std::ostringstream protocolOutput;
+    REQUIRE(RunAngelScriptLsp(protocolInput, protocolOutput) == 0);
+    const auto output = protocolOutput.str();
+    INFO(output);
+    const auto hover = FindResponse(output, 2).get<jsonxx::Object>("result")
+                           .get<jsonxx::Object>("contents").get<jsonxx::String>("value");
+    CHECK(FindResponse(output, 2).get<jsonxx::Object>("result")
+              .get<jsonxx::Object>("contents").get<jsonxx::String>("kind") == "markdown");
+    CHECK(hover.find("Adds two numbers.") != std::string::npos);
+    CHECK(hover.find("Returns their sum.") != std::string::npos);
+
+    const auto completionItems = [&](const int id) {
+        const auto result = FindResponse(output, id).get<jsonxx::Object>("result");
+        return result.get<jsonxx::Array>("items");
+    };
+    const auto findItem = [&](const jsonxx::Array &items, const std::string &label) -> const jsonxx::Object * {
+        for (unsigned int index = 0; index < items.size(); ++index)
+            if (items.has<jsonxx::Object>(index) && items.get<jsonxx::Object>(index).has<jsonxx::String>("label") &&
+                items.get<jsonxx::Object>(index).get<jsonxx::String>("label") == label)
+                return &items.get<jsonxx::Object>(index);
+        return nullptr;
+    };
+
+    const auto inheritedItems = completionItems(3);
+    const auto *inheritedItem = findItem(inheritedItems, "inheritedCall");
+    REQUIRE(inheritedItem != nullptr);
+    CHECK_FALSE(inheritedItem->has<jsonxx::Object>("documentation"));
+    REQUIRE(inheritedItem->has<jsonxx::Object>("data"));
+    CHECK(findItem(inheritedItems, "class") == nullptr);
+
+    std::ostringstream resolveInput;
+    resolveInput << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
+        FileUri(root) + "\",\"capabilities\":{\"textDocument\":{\"completion\":{\"completionItem\":{\"documentationFormat\":[\"markdown\"]}}}},"
+        "\"initializationOptions\":{\"apiDirectories\":[\"api\"],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+    resolveInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    resolveInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\",\"version\":1,\"text\":\"" + JsonEscape(source) + "\"}}}");
+    resolveInput << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"completionItem/resolve\",\"params\":" +
+        inheritedItem->json() + "}");
+    resolveInput << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}");
+    resolveInput << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    std::istringstream resolveProtocolInput(resolveInput.str());
+    std::ostringstream resolveProtocolOutput;
+    REQUIRE(RunAngelScriptLsp(resolveProtocolInput, resolveProtocolOutput) == 0);
+    const auto resolvedItem = FindResponse(resolveProtocolOutput.str(), 2).get<jsonxx::Object>("result");
+    CHECK(resolvedItem.get<jsonxx::Object>("documentation").get<jsonxx::String>("value") ==
+          "Invokes the base implementation.");
+
+    const auto addItems = completionItems(4);
+    const auto *addItem = findItem(addItems, "add");
+    REQUIRE(addItem != nullptr);
+    CHECK(addItem->get<jsonxx::Object>("textEdit").get<jsonxx::String>("newText") == "add");
+    CHECK_FALSE(addItem->has<jsonxx::Number>("insertTextFormat"));
+
+    CHECK(completionItems(5).empty());
+    CHECK(completionItems(6).empty());
+    CHECK(FindResponse(output, 7).get<jsonxx::Object>("result").get<jsonxx::Boolean>("isIncomplete"));
+    CHECK_FALSE(FindResponse(output, 8).get<jsonxx::Object>("result").get<jsonxx::Boolean>("isIncomplete"));
+    CHECK(findItem(completionItems(8), "return") != nullptr);
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript LSP only emits callable snippets for capable clients",
+          "[angelscript][lsp][completion]")
+{
+    const auto root = UniqueTempPath("coppercube-angelscript-completion-snippet-capabilities-");
+    const auto scripts = root / "scripts";
+    const auto sourcePath = scripts / "main.as";
+    std::filesystem::create_directories(scripts);
+    const std::string source =
+        "int add(int left, int right) { return left + right; }\n"
+        "void use() { add; }\n";
+    std::ofstream(sourcePath, std::ios::binary) << source;
+    const auto uri = FileUri(sourcePath);
+    const auto completionFor = [&](const bool snippets) {
+        const auto offset = source.find("add;") + 3;
+        const auto line = static_cast<std::size_t>(std::count(source.begin(), source.begin() + offset, '\n'));
+        const auto lineStart = source.rfind('\n', offset);
+        const auto character = offset - (lineStart == std::string::npos ? 0 : lineStart + 1);
+        std::ostringstream input;
+        input << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
+            FileUri(root) + "\",\"capabilities\":{\"textDocument\":{\"completion\":{\"completionItem\":{\"snippetSupport\":" +
+            (snippets ? "true" : "false") + "}}}},\"initializationOptions\":{\"apiDirectories\":[],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
+            uri + "\",\"version\":1,\"text\":\"" + JsonEscape(source) + "\"}}}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"" +
+            uri + "\"},\"position\":{\"line\":" + std::to_string(line) + ",\"character\":" +
+            std::to_string(character) + "}}}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+        std::istringstream protocolInput(input.str());
+        std::ostringstream protocolOutput;
+        REQUIRE(RunAngelScriptLsp(protocolInput, protocolOutput) == 0);
+        const auto response = FindResponse(protocolOutput.str(), 2).get<jsonxx::Object>("result");
+        const auto items = response.get<jsonxx::Array>("items");
+        for (unsigned int index = 0; index < items.size(); ++index) {
+            const auto &item = items.get<jsonxx::Object>(index);
+            if (item.has<jsonxx::String>("label") && item.get<jsonxx::String>("label") == "add") return item;
+        }
+        return jsonxx::Object{};
+    };
+
+    const auto snippetItem = completionFor(true);
+    REQUIRE(snippetItem.has<jsonxx::Object>("textEdit"));
+    CHECK(snippetItem.get<jsonxx::Number>("insertTextFormat") == 2);
+    CHECK(snippetItem.get<jsonxx::Object>("textEdit").get<jsonxx::String>("newText") ==
+          "add(${1:left}, ${2:right})$0");
+    const auto plainItem = completionFor(false);
+    REQUIRE(plainItem.has<jsonxx::Object>("textEdit"));
+    CHECK_FALSE(plainItem.has<jsonxx::Number>("insertTextFormat"));
+    CHECK(plainItem.get<jsonxx::Object>("textEdit").get<jsonxx::String>("newText") == "add");
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript LSP reads documentation from native API declarations",
+          "[angelscript][lsp][completion][hover][native-api]")
+{
+    const auto root = UniqueTempPath("coppercube-angelscript-native-docs-");
+    const auto api = root / "api";
+    const auto scripts = root / "scripts";
+    const auto apiPath = api / "native.asapi";
+    const auto sourcePath = scripts / "main.as";
+    std::filesystem::create_directories(api);
+    std::filesystem::create_directories(scripts);
+    {
+        std::ofstream predefined(apiPath, std::ios::binary);
+        predefined << "/// Native API documentation.\n"
+                      "int nativeDocumented(int count);\n";
+    }
+    const std::string source = "void use() { nativeDocumented(1); }\n";
+    std::ofstream(sourcePath, std::ios::binary) << source;
+    const auto uri = FileUri(sourcePath);
+    const auto call = source.find("nativeDocumented");
+    REQUIRE(call != std::string::npos);
+
+    std::ostringstream input;
+    input << Frame(std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"") +
+        FileUri(root) + "\",\"initializationOptions\":{\"apiDirectories\":[\"api\"],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\",\"version\":1,\"text\":\"" + JsonEscape(source) + "\"}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\"},\"position\":{\"line\":0,\"character\":" + std::to_string(call + 2) + "}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"" +
+        uri + "\"},\"position\":{\"line\":0,\"character\":" + std::to_string(call + std::string("nativeDocumented").size()) + "}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"completionItem/resolve\",\"params\":{\"label\":\"nativeDocumented\",\"data\":{\"path\":\"" +
+        JsonEscape(apiPath.string()) + "\",\"name\":\"nativeDocumented\",\"kind\":\"function\",\"owner\":\"\",\"row\":2,\"column\":1}}}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}");
+    input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+
+    std::istringstream protocolInput(input.str());
+    std::ostringstream protocolOutput;
+    REQUIRE(RunAngelScriptLsp(protocolInput, protocolOutput) == 0);
+    const auto output = protocolOutput.str();
+    INFO(output);
+    const auto hover = FindResponse(output, 2).get<jsonxx::Object>("result")
+                           .get<jsonxx::Object>("contents").get<jsonxx::String>("value");
+    CHECK(FindResponse(output, 2).get<jsonxx::Object>("result")
+              .get<jsonxx::Object>("contents").get<jsonxx::String>("kind") == "plaintext");
+    CHECK(hover.find("Native API documentation.") != std::string::npos);
+    const auto completionResult = FindResponse(output, 3).get<jsonxx::Object>("result");
+    const auto completion = completionResult.get<jsonxx::Array>("items");
+    bool foundDocumentedItem = false;
+    for (unsigned int index = 0; index < completion.size(); ++index) {
+        const auto &item = completion.get<jsonxx::Object>(index);
+        if (!item.has<jsonxx::String>("label") || item.get<jsonxx::String>("label") != "nativeDocumented")
+            continue;
+        CHECK(item.has<jsonxx::Object>("data"));
+        CHECK_FALSE(item.has<jsonxx::Object>("documentation"));
+        foundDocumentedItem = true;
+    }
+    CHECK(foundDocumentedItem);
+    const auto resolved = FindResponse(output, 4).get<jsonxx::Object>("result");
+    REQUIRE(resolved.has<jsonxx::Object>("documentation"));
+    CHECK(resolved.get<jsonxx::Object>("documentation").get<jsonxx::String>("kind") == "plaintext");
+    CHECK(resolved.get<jsonxx::Object>("documentation").get<jsonxx::String>("value") ==
+          "Native API documentation.");
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript source index maps UTF-8 and UTF-16 positions", "[angelscript][source-index][encoding]")
+{
+    auto engine = asCreateScriptEngine(ANGELSCRIPT_VERSION);
+    REQUIRE(engine);
+    const std::string source = "a\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80" "z\r\nnext";
+    const auto index = angelscript_lsp::source_index::Build(
+        *engine, source, {.parserMode = angelscript_lsp::source_index::ParserMode::None});
+    const auto utf8Index = angelscript_lsp::source_index::Build(
+        *engine, source, {.parserMode = angelscript_lsp::source_index::ParserMode::None, .utf8Positions = true});
+    const std::string characters = "a\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80" "z";
+    CHECK(angelscript_lsp::source_index::CharacterLength(characters, false) == 6);
+    CHECK(angelscript_lsp::source_index::CharacterLength(characters, true) == 11);
+    const std::vector<std::pair<std::size_t, std::size_t>> boundaries = {
+        {0, 0}, {1, 1}, {3, 2}, {6, 3}, {10, 5}, {11, 6}
+    };
+    for (const auto& [offset, utf16] : boundaries) {
+        INFO(offset);
+        const auto position = angelscript_lsp::source_index::PositionAt(index, offset);
+        CHECK(position.line == 0);
+        CHECK(position.character == utf16);
+        CHECK(angelscript_lsp::source_index::OffsetAt(index, {0, utf16}) == offset);
+    }
+    CHECK(angelscript_lsp::source_index::OffsetAt(index, {0, 4}) == 6);
+    CHECK(angelscript_lsp::source_index::OffsetAt(index, {0, 999}) == 11);
+    CHECK(angelscript_lsp::source_index::PositionAt(index, 13).line == 1);
+    CHECK(angelscript_lsp::source_index::OffsetAt(index, {1, 2}) == 15);
+    CHECK(angelscript_lsp::source_index::OffsetAt(source, {0, 4}, false) == 6);
+    CHECK(angelscript_lsp::source_index::OffsetAt(source, {1, 2}, false) == 15);
+    for (const auto& [offset, utf16] : boundaries) {
+        static_cast<void>(utf16);
+        CHECK(angelscript_lsp::source_index::PositionAt(utf8Index, offset).character == offset);
+        CHECK(angelscript_lsp::source_index::OffsetAt(utf8Index, {0, offset}) == offset);
+    }
+    CHECK(angelscript_lsp::source_index::OffsetAt(utf8Index, {0, 999}) == 11);
+    CHECK(angelscript_lsp::source_index::OffsetAt(utf8Index, {1, 2}) == 15);
+    CHECK(angelscript_lsp::source_index::OffsetAt(source, {0, 10}, true) == 10);
+    engine->Release();
+}
+
+TEST_CASE("AngelScript path keys normalize identity using platform case rules", "[angelscript][path-utils]")
+{
+    namespace path_utils = angelscript_lsp::path_utils;
+    const std::string path = "Folder/inner/../\xc3\xa9.as";
+    const std::string normalized = "Folder/\xc3\xa9.as";
+    const auto roundTrippedPath = path_utils::ToUtf8(path_utils::FromUtf8(path));
+    const auto absolutePath = path_utils::TryAbsolute(path_utils::FromUtf8(path));
+    REQUIRE(absolutePath);
+    CHECK(absolutePath->is_absolute());
+    CHECK(path_utils::Key(*absolutePath) ==
+          path_utils::Key(std::filesystem::current_path() / path_utils::FromUtf8(normalized)));
+    CHECK(path_utils::Key(std::string_view(path)) == path_utils::Key(std::string_view(normalized)));
+    CHECK(path_utils::Key(path_utils::FromUtf8(path)) == path_utils::Key(std::string_view(path)));
+    CHECK(path_utils::Key(std::string_view(roundTrippedPath)) == path_utils::Key(std::string_view(path)));
+    const auto uri = path_utils::UriFromPath("folder with space/file#name.as");
+    CHECK(uri == "file:///folder%20with%20space/file%23name.as");
+#ifdef _WIN32
+    CHECK(path_utils::PathFromUri(uri) == "\\folder with space\\file#name.as");
+#else
+    CHECK(path_utils::PathFromUri(uri) == "/folder with space/file#name.as");
+#endif
+    CHECK(path_utils::Key(std::string_view("Folder/one.as")) != path_utils::Key(std::string_view("Folder/two.as")));
+    CHECK(path_utils::IsDescendant(std::filesystem::path("Folder/inner/file.as"), std::filesystem::path("Folder")));
+    CHECK_FALSE(path_utils::IsDescendant(std::filesystem::path("Folder"), std::filesystem::path("Folder")));
+    CHECK_FALSE(path_utils::IsDescendant(std::filesystem::path("Folder/"), std::filesystem::path("Folder")));
+    CHECK_FALSE(path_utils::IsDescendant(std::filesystem::path("Folder-old/file.as"), std::filesystem::path("Folder")));
+#ifdef _WIN32
+    CHECK(path_utils::Key(std::string_view("Folder/Script.as")) == path_utils::Key(std::string_view("folder/script.as")));
+    CHECK(path_utils::Key(std::string_view("Folder\\Script.as")) == path_utils::Key(std::string_view("folder/script.as")));
+    CHECK(path_utils::IsDescendant(std::filesystem::path("folder/inner/file.as"), std::filesystem::path("Folder")));
+#else
+    CHECK(path_utils::Key(std::string_view("Folder/Script.as")) != path_utils::Key(std::string_view("folder/script.as")));
+#endif
+}
+
+TEST_CASE("AngelScript protocol preserves JSON envelopes and byte framing", "[angelscript][lsp][protocol]")
+{
+    namespace protocol = angelscript_lsp::lsp_protocol;
+    for (const std::string& id : {std::string("null"), std::string("\"request \\\"one\\\"\""), std::string("42")}) {
+        INFO(id);
+        jsonxx::Object response;
+        REQUIRE(response.parse(protocol::Response(id, R"({"text":"a b","items":[1,true]})")));
+        CHECK(response.get<jsonxx::String>("jsonrpc") == "2.0");
+        REQUIRE(response.has<jsonxx::Value>("id"));
+        if (id == "null") CHECK(response.get<jsonxx::Value>("id").is<jsonxx::Null>());
+        else if (id == "42") CHECK(response.get<jsonxx::Number>("id") == 42);
+        else CHECK(response.get<jsonxx::String>("id") == "request \"one\"");
+        REQUIRE(response.has<jsonxx::Object>("result"));
+        CHECK(response.get<jsonxx::Object>("result").get<jsonxx::String>("text") == "a b");
+
+        jsonxx::Object error;
+        REQUIRE(error.parse(protocol::Error(id, -32600, "bad \"request\"\nline")));
+        REQUIRE(error.has<jsonxx::Value>("id"));
+        if (id == "null") CHECK(error.get<jsonxx::Value>("id").is<jsonxx::Null>());
+        else if (id == "42") CHECK(error.get<jsonxx::Number>("id") == 42);
+        else CHECK(error.get<jsonxx::String>("id") == "request \"one\"");
+        REQUIRE(error.has<jsonxx::Object>("error"));
+        CHECK(error.get<jsonxx::Object>("error").get<jsonxx::Number>("code") == -32600);
+        CHECK(error.get<jsonxx::Object>("error").get<jsonxx::String>("message") == "bad \"request\"\nline");
+    }
+    jsonxx::Object notification;
+    REQUIRE(notification.parse(protocol::Notification("custom/notice", R"({"value":"a b"})")));
+    CHECK_FALSE(notification.has<jsonxx::Value>("id"));
+    CHECK(notification.get<jsonxx::String>("method") == "custom/notice");
+    CHECK(notification.get<jsonxx::Object>("params").get<jsonxx::String>("value") == "a b");
+
+    const std::string first = "{\"text\":\"\xc3\xa9\xf0\x9f\x98\x80\"}";
+    const std::string second = R"({"next":true})";
+    std::ostringstream written;
+    protocol::WriteMessage(written, first);
+    protocol::WriteMessage(written, second);
+    CHECK(written.str() == Frame(first) + Frame(second));
+    std::istringstream input(written.str());
+    std::string payload;
+    REQUIRE(protocol::ReadMessage(input, payload));
+    CHECK(payload == first);
+    REQUIRE(protocol::ReadMessage(input, payload));
+    CHECK(payload == second);
+    CHECK_FALSE(protocol::ReadMessage(input, payload));
+    std::istringstream alternate("content-length: 2\r\nX-Test: yes\r\n\r\n{}");
+    REQUIRE(protocol::ReadMessage(alternate, payload));
+    CHECK(payload == "{}");
+    std::istringstream emptyFrame("Content-Length: 0\r\n\r\n");
+    REQUIRE(protocol::ReadMessage(emptyFrame, payload));
+    CHECK(payload.empty());
+    for (const std::string& invalid : {std::string("X-Test: yes\r\n\r\n{}"),
+            std::string("Content-Length: -1\r\n\r\n"), std::string("Content-Length: 2x\r\n\r\n{}"),
+            std::string("Content-Length: 67108865\r\n\r\n"),
+            std::string("Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"),
+            std::string("Content-Length: 2\r\n"), std::string("Content-Length: 3\r\n\r\n{}")}) {
+        INFO(invalid);
+        std::istringstream malformed(invalid);
+        CHECK_FALSE(protocol::ReadMessage(malformed, payload));
+    }
+}
+
+TEST_CASE("AngelScript LSP negotiates client position encodings", "[angelscript][lsp][encoding]")
+{
+    const auto root = UniqueTempPath("coppercube-angelscript-encoding-negotiation-");
+    std::filesystem::create_directories(root);
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"{}", "utf-16"},
+        {R"({"general":{"positionEncodings":[]}})", "utf-16"},
+        {R"({"general":{"positionEncodings":["utf-32"]}})", "utf-16"},
+        {R"({"general":{"positionEncodings":["utf-32",null,"utf-8","utf-16"]}})", "utf-8"},
+        {R"({"general":{"positionEncodings":["utf-16","utf-8"]}})", "utf-16"},
+        {R"({"general":{"positionEncodings":["utf-8"]}})", "utf-8"}
+    };
+    for (const auto& [capabilities, expected] : cases) {
+        INFO(capabilities);
+        std::ostringstream input;
+        input << Frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" +
+            FileUri(root) + "\",\"capabilities\":" + capabilities +
+            ",\"initializationOptions\":{\"apiDirectories\":[],\"modules\":[]}}}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+        std::istringstream requests(input.str());
+        std::ostringstream output;
+        REQUIRE(RunAngelScriptLsp(requests, output) == 0);
+        const auto response = FindResponse(output.str(), 1);
+        REQUIRE(response.has<jsonxx::Object>("result"));
+        const auto result = response.get<jsonxx::Object>("result");
+        REQUIRE(result.has<jsonxx::Object>("capabilities"));
+        const auto serverCapabilities = result.get<jsonxx::Object>("capabilities");
+        REQUIRE(serverCapabilities.has<jsonxx::String>("positionEncoding"));
+        CHECK(serverCapabilities.get<jsonxx::String>("positionEncoding") == expected);
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("AngelScript LSP respects negotiated positions across features",
+          "[angelscript][lsp][encoding]")
+{
+    const auto root = UniqueTempPath("coppercube-angelscript-encoding-positions-");
+    const auto sourcePath = root / "scripts" / "main.as";
+    std::filesystem::create_directories(sourcePath.parent_path());
+    const std::string firstLine = "/*\xc3\xa9\xf0\x9f\x98\x80*/ int target() { return 1; }";
+    const std::string initialLine = "void use() { /*\xc3\xa9\xf0\x9f\x98\x80*/ int value; value = targXX(); }";
+    const std::string intermediateLine = "void use() { /*\xc3\xa9\xe4\xb8\xad*/ int value; value = targXX(); }";
+    const std::string editedLine = "void use() { /*\xc3\xa9\xe4\xb8\xad*/ int value; value = target(); }";
+    const std::string brokenLine = "void use() { /*\xc3\xa9\xe4\xb8\xad*/ int value; value = int; }";
+    const std::string initial = firstLine + "\r\n" + initialLine + "\r\n";
+    std::ofstream(sourcePath, std::ios::binary) << initial;
+    const auto uri = FileUri(sourcePath);
+    for (const bool utf8 : {false, true}) {
+        INFO((utf8 ? "utf-8" : "utf-16"));
+        const auto column = [utf8](const std::string& line, const std::size_t offset) {
+            return utf8 ? offset : Utf16Column(line, offset);
+        };
+        const auto emoji = initialLine.find("\xf0\x9f\x98\x80");
+        const auto badName = intermediateLine.find("targXX");
+        const auto call = editedLine.find("target()");
+        const auto declaration = firstLine.find("target()");
+        const auto diagnostic = brokenLine.find(";", brokenLine.find("value = int"));
+        REQUIRE(emoji != std::string::npos);
+        REQUIRE(badName != std::string::npos);
+        REQUIRE(call != std::string::npos);
+        REQUIRE(declaration != std::string::npos);
+        REQUIRE(diagnostic != std::string::npos);
+        const auto range = [&](const std::size_t start, const std::size_t end) {
+            return "{\"start\":{\"line\":1,\"character\":" + std::to_string(start) +
+                "},\"end\":{\"line\":1,\"character\":" + std::to_string(end) + "}}";
+        };
+        const auto change = [&](const std::string& r, const std::string& text) {
+            return "{\"range\":" + r + ",\"text\":\"" + JsonEscape(text) + "\"}";
+        };
+        const auto changeDocument = [&](const int version, const std::string& changes) {
+            return Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"" +
+                uri + "\",\"version\":" + std::to_string(version) + "},\"contentChanges\":[" + changes + "]}}");
+        };
+        std::ostringstream input;
+        input << Frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" +
+            FileUri(root) + "\",\"capabilities\":{\"general\":{\"positionEncodings\":[\"" +
+            (utf8 ? "utf-8" : "utf-16") + "\"]}},\"initializationOptions\":{\"apiDirectories\":[],\"modules\":[{\"name\":\"game\",\"path\":\"scripts\"}]}}}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" +
+            uri + "\",\"languageId\":\"angelscript\",\"version\":1,\"text\":\"" + JsonEscape(initial) + "\"}}}");
+        input << changeDocument(2,
+            change(range(column(initialLine, emoji), column(initialLine, emoji + 4)), "\xe4\xb8\xad") + "," +
+            change(range(column(intermediateLine, badName + 4), column(intermediateLine, badName + 6)), "et"));
+        const auto requestPosition = "{\"line\":1,\"character\":" + std::to_string(column(editedLine, call + 1)) + "}";
+        input << Frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"" +
+            uri + "\"},\"position\":" + requestPosition + "}}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"" +
+            uri + "\"},\"position\":" + requestPosition + ",\"context\":{\"includeDeclaration\":true}}}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"}}}");
+        input << changeDocument(3, change(range(column(editedLine, call), column(editedLine, call + 8)), "int"));
+        input << Frame("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"use\"}}");
+        const auto badExpression = brokenLine.find("int;", brokenLine.find("value ="));
+        REQUIRE(badExpression != std::string::npos);
+        input << changeDocument(4, change(range(column(brokenLine, badExpression), column(brokenLine, badExpression + 3)), "target()"));
+        input << Frame("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"use\"}}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\",\"params\":null}");
+        input << Frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+        std::istringstream requests(input.str());
+        std::ostringstream output;
+        REQUIRE(RunAngelScriptLsp(requests, output) == 0);
+        const auto result = output.str();
+        INFO(result);
+        const auto definitions = ResponseArray(result, 2);
+        REQUIRE(definitions.size() == 1);
+        const auto definition = definitions.get<jsonxx::Object>(0);
+        CHECK(definition.get<jsonxx::String>("uri") == uri);
+        const auto definitionRange = definition.get<jsonxx::Object>("range");
+        CHECK(definitionRange.get<jsonxx::Object>("start").get<jsonxx::Number>("line") == 0);
+        CHECK(definitionRange.get<jsonxx::Object>("start").get<jsonxx::Number>("character") == column(firstLine, declaration));
+        CHECK(definitionRange.get<jsonxx::Object>("end").get<jsonxx::Number>("character") == column(firstLine, declaration + 6));
+        const auto references = ResponseArray(result, 3);
+        REQUIRE(references.size() == 2);
+        bool foundCall = false;
+        bool foundDeclaration = false;
+        for (unsigned int i = 0; i < references.size(); ++i) {
+            const auto reference = references.get<jsonxx::Object>(i);
+            CHECK(reference.get<jsonxx::String>("uri") == uri);
+            const auto referenceRange = reference.get<jsonxx::Object>("range");
+            const auto start = referenceRange.get<jsonxx::Object>("start");
+            const auto end = referenceRange.get<jsonxx::Object>("end");
+            if (start.get<jsonxx::Number>("line") == 1 && start.get<jsonxx::Number>("character") == column(editedLine, call)) {
+                CHECK(end.get<jsonxx::Number>("line") == 1);
+                CHECK(end.get<jsonxx::Number>("character") == column(editedLine, call + 6));
+                foundCall = true;
+            }
+            if (start.get<jsonxx::Number>("line") == 0 && start.get<jsonxx::Number>("character") == column(firstLine, declaration)) {
+                CHECK(end.get<jsonxx::Number>("line") == 0);
+                CHECK(end.get<jsonxx::Number>("character") == column(firstLine, declaration + 6));
+                foundDeclaration = true;
+            }
+        }
+        CHECK(foundCall);
+        CHECK(foundDeclaration);
+        const auto tokens = ReadSemanticTokens(result, 4);
+        const auto* declarationToken = FindSemanticToken(tokens, 0, column(firstLine, declaration));
+        const auto* callToken = FindSemanticToken(tokens, 1, column(editedLine, call));
+        REQUIRE(declarationToken);
+        REQUIRE(callToken);
+        CHECK(declarationToken->length == 6);
+        CHECK(callToken->length == 6);
+        CHECK(declarationToken->type == 2);
+        CHECK(callToken->type == 2);
+
+        bool foundDiagnostic = false;
+        bool clearedDiagnostics = false;
+        std::istringstream messages(result);
+        std::string payload;
+        while (angelscript_lsp::lsp_protocol::ReadMessage(messages, payload)) {
+            jsonxx::Object message;
+            REQUIRE(message.parse(payload));
+            if (!message.has<jsonxx::String>("method") ||
+                message.get<jsonxx::String>("method") != "textDocument/publishDiagnostics" ||
+                !message.has<jsonxx::Object>("params")) continue;
+            const auto params = message.get<jsonxx::Object>("params");
+            if (!params.has<jsonxx::String>("uri") || params.get<jsonxx::String>("uri") != uri ||
+                !params.has<jsonxx::Number>("version") || !params.has<jsonxx::Array>("diagnostics")) continue;
+            const auto version = params.get<jsonxx::Number>("version");
+            const auto diagnostics = params.get<jsonxx::Array>("diagnostics");
+            if (version == 4 && diagnostics.empty()) clearedDiagnostics = true;
+            if (version != 3) continue;
+            for (unsigned int i = 0; i < diagnostics.size(); ++i) {
+                const auto item = diagnostics.get<jsonxx::Object>(i);
+                if (!item.has<jsonxx::String>("message") || item.get<jsonxx::String>("message") != "Expected '('") continue;
+                const auto diagnosticRange = item.get<jsonxx::Object>("range");
+                const auto start = diagnosticRange.get<jsonxx::Object>("start");
+                const auto end = diagnosticRange.get<jsonxx::Object>("end");
+                CHECK(start.get<jsonxx::Number>("line") == 1);
+                CHECK(start.get<jsonxx::Number>("character") == column(brokenLine, diagnostic));
+                CHECK(end.get<jsonxx::Number>("character") == column(brokenLine, diagnostic + 1));
+                foundDiagnostic = true;
+            }
+        }
+        CHECK(foundDiagnostic);
+        CHECK(clearedDiagnostics);
+    }
     std::filesystem::remove_all(root);
 }

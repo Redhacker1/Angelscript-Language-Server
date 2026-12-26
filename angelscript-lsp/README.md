@@ -1,16 +1,16 @@
-# CopperCube AngelScript Language Server
+# AngelScript Language Server
 
 This package provides a native C++ AngelScript LSP worker. The VS Code and JetBrains plugins launch the worker directly over stdio, so LSP framing, compilation, reflection and editor requests run in one native process without requiring the game.
 
 ## Architecture and embedding
 
-`lsp_server.cpp` owns the native editor-facing LSP lifecycle, workspace configuration, unsaved overlays, diagnostics, completion, hover, navigation, and symbols. AngelScript's compiler and reflection APIs provide the primary analysis. The VS Code and JetBrains plugins are process-launch and configuration adapters, not duplicate language services.
+`lsp_server.cpp` owns the native editor-facing LSP lifecycle, workspace configuration, analysis scheduling, and request dispatch. `lsp_document_store.cpp` owns open-document overlays and cached source indexes; `lsp_symbol_index.cpp` provides stable-offset exact and substring symbol lookup. Focused modules under `features/` compute document-symbol outlines, signature help, folding ranges, and selection ranges from indexed source and resolved symbol inputs. `lsp_protocol.cpp` owns framing, JSON-RPC envelopes, and advertised capabilities; `path_utils.cpp` provides shared platform-aware path identity. AngelScript's compiler and reflection APIs provide the primary analysis. The VS Code and JetBrains plugins are process-launch and configuration adapters, not duplicate language services.
 
 The source structure model exposes one provider interface for engine-backed parsing and tolerant token recovery. Engine-first parsing is enabled by default; set `ANGELSCRIPT_LSP_ENABLE_PARSER_ADAPTER=OFF` at CMake configure time to use only the token parser. The shared model carries owned namespace/type/function scopes, global and local declarations, calls and argument ranges; outlines, local navigation/completion, signature-help argument tracking, semantic declaration roles, folding, and selection ranges query that model without selecting parser-specific behavior. Engine facts are supplemented by conservative token recovery when needed, including after incomplete edits. Syntax structure does not resolve expression types, select overloads, or establish safe cross-file symbol identity, so reflection remains primary for semantic features and rename remains conservative. The engine adapter is coupled to the vendored engine's internal C++ layout, and its successful parse is superficial syntax parsing, not semantic validation; the two paths are not full-grammar equivalents, especially for ambiguous or incomplete declarations.
 
-`worker_main.cpp` accepts `--stdio` and implements LSP `Content-Length` framing through `lsp_server.cpp`.
+`worker_main.cpp` accepts `--stdio` and implements LSP `Content-Length` framing through the protocol component.
 
-The native server creates a fresh, standalone AngelScript analysis engine for each workspace analysis, applies open-buffer overlays, and uses AngelScript compilation and reflection. It does not construct or link the CopperCube runtime, execute edited script code, or depend on game-native registration callbacks. TextMate highlighting remains a fallback bundled separately by each plugin. Semantic
+The native server maintains a standalone AngelScript analysis engine on a background worker, applies open-buffer overlays, and uses AngelScript compilation and reflection. It does not construct or link the CopperCube runtime, execute edited script code, or depend on game-native registration callbacks. TextMate highlighting remains a fallback bundled separately by each plugin. Semantic
 tokens are served by this worker and classify identifiers from AngelScript reflection,
 including script classes and native interfaces. The `nativeApi` semantic modifier marks
 application-registered symbols but not namespaces, so clients can style them separately.
@@ -82,17 +82,23 @@ For a first read, follow one document from the editor to the compiler:
 
 The declaration-registration passes in `worker.cpp` are ordered to satisfy dependencies: typedefs first; type declarations next (including template callbacks and interface signatures); template members and funcdefs next; then ordinary object members, synthesized zero-argument factories for newly registered reference types when no registered factory accepts zero arguments, global properties, and global functions. Keep the phases separate when a new declaration kind depends on a type or funcdef being registered first. Object-member splitting and constructor/destructor behavior registration are shared helpers; template-specific duplicate handling remains separate by design.
 
-The request-scoped analysis engine owns the temporary AngelScript registrations and placeholder storage used for global properties. Do not retain reflected AngelScript pointers after that analysis ends, invoke native stubs, or use placeholder globals as application data. In normal LSP operation the server performs analysis synchronously when the document/workspace changes according to its settings, then services editor requests from the resulting analysis state.
+The analysis engine owns AngelScript registrations and placeholder storage used for global properties. Do not retain reflected AngelScript pointers after the corresponding analysis ends, invoke native stubs, or use placeholder globals as application data. In normal LSP operation the server debounces changes and builds snapshots on a background worker; requests needing current results wait for the applicable snapshot.
 
 When debugging, first check whether the worker initialized, then inspect the reported module diagnostics and configured native API files. A type missing from script compilation usually points to the workspace API configuration or declaration-registration diagnostics; a symbol available in one module but not another may indicate module ordering or visibility rather than a language-server transport problem.
 
 ### Non-obvious behavior
 
-- Open buffers are overlays over disk content. The native server currently analyzes synchronously on document changes; expensive workspaces may delay later requests while compilation is running.
-- AngelScript diagnostic columns count UTF-8 bytes, while LSP columns count UTF-16 code units. The C++ adapter converts document positions and compiler diagnostic ranges between those units.
+- Open buffers are overlays over disk content. Analysis is debounced and runs in the background; requests that require current compiler data may wait for it.
+- AngelScript diagnostic columns count UTF-8 bytes. LSP positions default to UTF-16 code units and use UTF-8 bytes when negotiated by the client; the adapter converts compiler ranges and editor positions accordingly.
 - Lexical features share one AngelScript `ParseToken` pass to classify tokens and, where needed, produce a comment/string-masked source view; this keeps heredocs and numeric values intact while preserving byte offsets and line breaks. References and rename match compiler-classified identifier tokens, so numeric literal fragments are not treated as names, and rename accepts only a replacement that is exactly one AngelScript identifier token. A small tolerant source parser still identifies declarations and scopes in incomplete buffers; it complements compiler reflection rather than attempting to duplicate the full AngelScript grammar.
 - AngelScript reflection supplies signatures, native provenance, and compiled function-local and parameter types (including `auto`). The source index associates those types with their enclosing functions; for incomplete edits, hover and completion may reuse a previous successful local type only when the function header and full local declaration statement still match. This fallback is withheld for inlay hints and when analysis is disabled or the declaration context changed. Unqualified members are limited to the enclosing class; completion, hover, and semantic tokens resolve simple dot receivers and array elements against their type, and `::` members against their qualifier. Unknown or ambiguous receivers are not matched to arbitrary same-named members. This is not a full AngelScript expression parser: chained calls and other complex receivers may remain unresolved, and built-ins without source locations have no invented definition target.
 - Reflection is request-scoped. A failed module has no usable AngelScript reflection, dependent modules are skipped to limit diagnostic cascades, and independent modules may still be analyzed. Lexical indexing can still offer incomplete-edit assistance but does not make that failed module semantically valid.
+
+### Standard editor features
+
+The worker advertises declaration and type-definition navigation, interface implementation lookup, call and type hierarchies, `prepareRename`, formatting and range formatting, quick-fix code actions for supported compiler-observed scalar conversions, include document links, completion-item resolution, and semantic-token range and delta requests. Formatting is deliberately conservative: it adjusts indentation from parsed braces while leaving token text, comments, strings, line endings, and other spacing unchanged. Conversion quick fixes are limited to a single identifier or numeric literal and scalar targets for which the source expression was observed by the compiler; ambiguous or unsupported expressions receive no action.
+
+Hierarchy and cross-reference results require successful compiler analysis and can be incomplete for failed modules or references the compiler snapshot could not resolve. Include links are emitted only for existing paths relative to the including file. Semantic-token deltas use a bounded per-session result cache; an expired or unknown result ID receives a full response. Initialization prefers the first `workspaceFolders` entry over `rootUri` and the deprecated `rootPath`; analysis configuration still models one workspace root, so additional workspace folders are not independently analyzed.
 
 ## Build the standalone worker
 
@@ -135,12 +141,12 @@ The worker can discover a project manifest without plugin-specific logic. It che
 
 `path` is shorthand for one source directory; `paths` allows a module to combine directories. `dependsOn` controls compilation order and validates unknown dependencies and cycles. VS Code and JetBrains only need to provide the workspace root; the native worker owns manifest discovery and module ordering. Explicit LSP settings still take precedence over the discovered manifest.
 
-With no explicit `coppercubeAngelScript.modules` setting or project manifest, analysis recursively compiles supported AngelScript files below the workspace root as one `workspace` module. This makes the worker independent of any repository layout. Define a custom module graph when separate compilation units or dependency ordering are required:
+With no explicit `angelscript.modules` setting or project manifest, analysis recursively compiles supported AngelScript files below the workspace root as one `workspace` module. This makes the worker independent of any repository layout. Define a custom module graph when separate compilation units or dependency ordering are required:
 
 ```json
 {
-  "coppercubeAngelScript.apiDirectories": ["as.predefined"],
-  "coppercubeAngelScript.modules": [
+  "angelscript.apiDirectories": ["as.predefined"],
+  "angelscript.modules": [
     { "name": "engine", "path": "scripting/Engine" },
     { "name": "game", "paths": ["scripting/shared", "scripting/game"], "dependsOn": ["engine"] },
     { "name": "plugin1", "path": "plugins/plugin1", "dependsOn": ["engine"] },
@@ -153,21 +159,21 @@ Each module is compiled as a separate AngelScript module in dependency order. A 
 
 ## Optional VS Code settings
 
-The VS Code extension exposes these workspace settings:
+The VS Code extension exposes these workspace settings. The legacy `coppercubeAngelScript.*` names remain supported; at the same scope an explicitly configured `angelscript.*` value takes precedence.
 
-- `coppercubeAngelScript.apiDirectories` and `coppercubeAngelScript.modules` configure declaration inputs and module layout.
-- `coppercubeAngelScript.analyzeOnChange` defaults to `true`. Set it to `false` for large workspaces to avoid synchronous compilation after every keystroke; analysis still runs when a document is opened, saved, or workspace files change. After an edit, compiler-local types are withheld until analysis runs again, so `auto` receivers may temporarily be unresolved.
-- `coppercubeAngelScript.enableDiagnostics` defaults to `true`. Disable it when compiler diagnostics are noisy; completion, symbols, and navigation remain available.
-- `coppercubeAngelScript.maxCompletionItems` defaults to `500` and can be reduced for very large APIs.
+- `angelscript.apiDirectories` and `angelscript.modules` configure declaration inputs and module layout.
+- `angelscript.analyzeOnChange` defaults to `true`. Set it to `false` for large workspaces to avoid compilation after edits; analysis still runs when a document is opened, saved, or workspace files change. After an edit, compiler-local types are withheld until analysis runs again, so `auto` receivers may temporarily be unresolved.
+- `angelscript.enableDiagnostics` defaults to `true`. Disable it when compiler diagnostics are noisy; completion, symbols, and navigation remain available.
+- `angelscript.maxCompletionItems` defaults to `500` and can be reduced for very large APIs.
 
-The native worker analyzes synchronously by design. Disabling `analyzeOnChange` is the available responsiveness control; it does not change the default behavior.
+The native worker debounces edits and analyzes on a background thread. Disabling `analyzeOnChange` reduces compilation further.
 
 ## Language features and boundaries
 
 - TextMate provides baseline syntax highlighting, including both keywords in `using namespace`. Semantic tokens classify script and native symbols and apply `nativeApi` to registered API types, functions, members, and globals, but not namespaces. Actual colors depend on the editor and theme.
 - Diagnostics come from real AngelScript preprocessing and compilation in the standalone worker, using open buffers as overlays.
-- Completion requests are triggered while typing identifier characters as well as after `.`, `:`, and `@`; returned edits replace the current identifier prefix. Completion and hover prefer signatures and types reflected from AngelScript's native registrations and successfully built modules, with a tolerant source index for locations, lexical scopes, and incomplete edits. Member completion and hover resolve simple receivers and array elements against reflected or source types, while unqualified completion includes substring matches, limits class members to the enclosing class, and ranks matching prefixes and compatible return types first. Signature help lists callable overloads for the resolved receiver, reports each overload's parameter labels, and tracks the active argument across nested calls. Go-to-definition applies a class-owner filter to unqualified references; arbitrary receiver expressions are not fully type-inferred. Go-to-definition uses reflected declaration positions where available and indexed source locations otherwise; declarations without source locations are not given invented targets.
-- References, document highlights, and rename operate on open AngelScript buffers and ignore comments and strings. Rename validates the replacement as one AngelScript identifier token and returns a standard multi-file workspace edit for the open buffers.
+- Completion requests are triggered while typing identifier characters as well as after `.`, `:`, and `@`; returned edits replace the current identifier prefix. Completion and hover prefer signatures and types reflected from AngelScript's native registrations and successfully built modules, with a tolerant source index for locations, lexical scopes, and incomplete edits. Member completion and hover resolve simple receivers and array elements against reflected or source types; member completion includes inherited members, while unqualified completion includes substring matches, AngelScript keywords, and ranks matching prefixes and compatible return types first. When the client supports snippets, callable completions include parameter placeholders and closing parentheses unless a call parenthesis is already present. Adjacent `///`, `//!`, `/** ... */`, and `/*! ... */` comments are attached to hover and completion items using the client's supported markup format when a declaration source is available, including configured native API files. Results capped by `maxCompletionItems` are marked incomplete. Signature help lists callable overloads for the resolved receiver, reports each overload's parameter labels, and tracks the active argument across nested calls. Go-to-definition applies a class-owner filter to unqualified references; arbitrary receiver expressions are not fully type-inferred. Go-to-definition uses reflected declaration positions where available and indexed source locations otherwise; declarations without source locations are not given invented targets.
+- References and rename include open buffers and closed files from the analyzed module graph; document highlights operate on the current document. They ignore comments and strings. Rename validates the replacement as one AngelScript identifier token and returns a multi-file workspace edit.
 - Document and workspace symbols combine AngelScript reflection with the source index. Document outlines nest declarations under namespace, type, and function scopes when the client supports hierarchical document symbols; clients without that capability receive flat symbol information with container names. Open or incomplete scopes extend to the document boundary. If a module fails to compile, its reflection is unavailable; modules depending on it are skipped for that request to avoid cascaded diagnostics, while independent modules are still analyzed.
 - The worker analyzes the standalone engine plus exported API declarations, not registrations added dynamically by a running game or plugin process.
 
@@ -184,6 +190,15 @@ node --test angelscript-vscode/extension.test.js
 `AngelscriptLspTestDiscovery` checks that every Catch2 test name appears on one line in the
 default listing. Keep test case names short enough to avoid wrapping; some IDE Catch2 runners
 cannot associate wrapped names with results and leave tests appearing stopped.
+
+An opt-in generated-workspace benchmark measures startup through the first completion response:
+
+```powershell
+node angelscript-lsp\benchmarks\large_workspace.js cmake-build-debug\tools\angelscript-lsp\AngelscriptLspWorker.exe
+```
+
+Optional numeric arguments set the number of native API functions and source files (defaults:
+3,000 and 100). Compare timings on the same machine and build configuration; they are not a test threshold.
 
 Run `git diff --check` after editing to catch whitespace errors.
 

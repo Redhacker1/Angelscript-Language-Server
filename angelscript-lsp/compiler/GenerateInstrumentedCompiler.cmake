@@ -24,6 +24,23 @@ if(NOT no_conversion_return_count EQUAL 5)
 	message(FATAL_ERROR "Expected five ImplicitConversion failure returns, found ${no_conversion_return_count}; review the LSP adapter.")
 endif()
 
+set(instrumentable_returns
+	"return asCC_NO_CONV"
+	"return ImplicitConvLambdaToFunc(ctx, to, node, convType, generateCode)"
+	"return asCC_VARIABLE_CONV"
+	"return ImplicitConvObjectToPrimitive(ctx, to, node, convType, generateCode)"
+	"return ImplicitConvPrimitiveToPrimitive(ctx, to, node, convType, generateCode)"
+	"return ImplicitConvPrimitiveToObject(ctx, to, node, convType, generateCode, allowObjectConstruct)"
+	"return ImplicitConvObjectToObject(ctx, to, node, convType, generateCode, allowObjectConstruct)")
+string(REGEX MATCHALL "return[ \t]*[^;\r\n]*" source_returns "${conversion_function}")
+foreach(source_return IN LISTS source_returns)
+	string(STRIP "${source_return}" source_return)
+	list(FIND instrumentable_returns "${source_return}" supported_return_index)
+	if(supported_return_index EQUAL -1)
+		message(FATAL_ERROR "An ImplicitConversion return is not supported by the LSP adapter; review the compiler source.")
+	endif()
+endforeach()
+
 set(assertion_anchor "\t\t      ctx->IsAnonymousInitList() );")
 string(FIND "${conversion_function}" "${assertion_anchor}" assertion_end)
 if(assertion_end EQUAL -1)
@@ -71,26 +88,19 @@ string(SUBSTRING "${conversion_function}" ${insertion_point} -1 function_suffix)
 ]=])
 set(conversion_function "${function_prefix}${observer_code}${function_suffix}")
 
-string(REPLACE "return asCC_NO_CONV" "return finishConversion(asCC_NO_CONV)" conversion_function "${conversion_function}")
-string(REPLACE "return ImplicitConvLambdaToFunc(ctx, to, node, convType, generateCode)" "return finishConversion(ImplicitConvLambdaToFunc(ctx, to, node, convType, generateCode))" conversion_function "${conversion_function}")
-string(REPLACE "return asCC_VARIABLE_CONV" "return finishConversion(asCC_VARIABLE_CONV)" conversion_function "${conversion_function}")
-string(REPLACE "return ImplicitConvObjectToPrimitive(ctx, to, node, convType, generateCode)" "return finishConversion(ImplicitConvObjectToPrimitive(ctx, to, node, convType, generateCode))" conversion_function "${conversion_function}")
-string(REPLACE "return ImplicitConvPrimitiveToPrimitive(ctx, to, node, convType, generateCode)" "return finishConversion(ImplicitConvPrimitiveToPrimitive(ctx, to, node, convType, generateCode))" conversion_function "${conversion_function}")
-string(REPLACE "return ImplicitConvPrimitiveToObject(ctx, to, node, convType, generateCode, allowObjectConstruct)" "return finishConversion(ImplicitConvPrimitiveToObject(ctx, to, node, convType, generateCode, allowObjectConstruct))" conversion_function "${conversion_function}")
-string(REPLACE "return ImplicitConvObjectToObject(ctx, to, node, convType, generateCode, allowObjectConstruct)" "return finishConversion(ImplicitConvObjectToObject(ctx, to, node, convType, generateCode, allowObjectConstruct))" conversion_function "${conversion_function}")
-
-foreach(unwrapped_return
- "return asCC_NO_CONV"
- "return ImplicitConvLambdaToFunc(ctx, to, node, convType, generateCode)"
- "return asCC_VARIABLE_CONV"
- "return ImplicitConvObjectToPrimitive(ctx, to, node, convType, generateCode)"
- "return ImplicitConvPrimitiveToPrimitive(ctx, to, node, convType, generateCode)"
- "return ImplicitConvPrimitiveToObject(ctx, to, node, convType, generateCode, allowObjectConstruct)"
- "return ImplicitConvObjectToObject(ctx, to, node, convType, generateCode, allowObjectConstruct)")
+function(wrap_and_check_conversion_return unwrapped_return)
+	string(REGEX REPLACE "^return " "" conversion_result "${unwrapped_return}")
+	set(wrapped_return "return finishConversion(${conversion_result})")
+	string(REPLACE "${unwrapped_return}" "${wrapped_return}" conversion_function "${conversion_function}")
 	string(FIND "${conversion_function}" "${unwrapped_return}" remaining_return)
 	if(NOT remaining_return EQUAL -1)
 		message(FATAL_ERROR "An ImplicitConversion return was not instrumented; review the LSP compiler adapter.")
 	endif()
+	set(conversion_function "${conversion_function}" PARENT_SCOPE)
+endfunction()
+
+foreach(unwrapped_return IN LISTS instrumentable_returns)
+	wrap_and_check_conversion_return("${unwrapped_return}")
 endforeach()
 
 string(SUBSTRING "${source}" 0 ${function_start} source_prefix)

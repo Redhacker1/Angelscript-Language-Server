@@ -60,7 +60,7 @@
     },
     "keywords": {
       "patterns": [
-        {"name": "keyword.control.angelscript", "match": "\\b(if|else|switch|case|default|for|while|do|break|continue|return|try|catch|throw|yield|import|from|using)\\b"},
+        {"name": "keyword.control.angelscript", "match": "\\b(if|else|switch|case|default|for|while|do|break|continue|return|try|catch|throw|yield|import|from|using|this)\\b"},
         {"name": "storage.modifier.angelscript", "match": "\\b(const|private|protected|shared|external|final|abstract|override|explicit|property|in|out|inout|is|not|and|or)\\b"},
         {"name": "storage.type.angelscript", "match": "\\b(class|interface|enum|typedef|funcdef|namespace|mixin|struct)\\b"},
         {"name": "storage.type.primitive.angelscript", "match": "\\b(void|bool|int8|int16|int|int64|uint8|uint16|uint|uint64|float|double|string|auto)\\b"}

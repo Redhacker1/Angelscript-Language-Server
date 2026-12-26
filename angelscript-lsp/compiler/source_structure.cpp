@@ -1,15 +1,43 @@
 #include "source_structure.h"
 #include "parser_adapter.h"
+#include "../string_utils.h"
 
 #include <algorithm>
-#include <cctype>
 #include <functional>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace angelscript_lsp::source_structure {
+    Node MakeNamedVariable(const std::string_view name, const ByteRange nameRange, const std::string_view type) {
+        Node variable;
+        variable.kind = NodeKind::Variable;
+        variable.hasRange = true;
+        variable.range = nameRange;
+        variable.hasName = true;
+        variable.nameStart = nameRange.start;
+        variable.name.assign(name);
+        variable.type.assign(type);
+        return variable;
+    }
+
+    void SetLocalOwnership(Node& variable, const ByteRange scope, const std::string_view ownerFunction) {
+        variable.hasScopeRange = true;
+        variable.scopeRange = scope;
+        variable.ownerFunction.assign(ownerFunction);
+    }
+
     namespace {
+        std::string_view ClosingDelimiter(const std::string& opening) {
+            if (opening == "(") return ")";
+            if (opening == "[") return "]";
+            if (opening == "{") return "}";
+            return {};
+        }
+
         std::size_t MatchingClose(const std::vector<script_tokenizer::Token>& tokens, const std::size_t openingIndex,
-                                  const std::string& opening, const std::string& closing,
+                                  const std::string& opening, const std::string_view closing,
                                   const std::vector<std::size_t>& matchingDelimiters) {
             if (openingIndex >= tokens.size()) return tokens.size();
             if (matchingDelimiters.size() == tokens.size()) {
@@ -27,13 +55,22 @@ namespace angelscript_lsp::source_structure {
             return tokens.size();
         }
 
+        std::size_t FunctionTerminatorAfterParameters(const std::vector<script_tokenizer::Token>& tokens,
+                                                      const std::size_t closingIndex) {
+            if (closingIndex >= tokens.size()) return tokens.size();
+            auto after = closingIndex + 1;
+            while (after < tokens.size() && (tokens[after].text == "const" || tokens[after].text == "override" ||
+                                             tokens[after].text == "final"))
+                ++after;
+            return after < tokens.size() && (tokens[after].text == "{" || tokens[after].text == ";")
+                       ? after
+                       : tokens.size();
+        }
+
         void NormalizeCallRanges(std::vector<Node>& nodes, const ParseRequest& request) {
             for (auto& node : nodes) {
                 if (node.kind == NodeKind::Call && node.hasName) {
-                    const auto name = std::lower_bound(request.tokens.begin(), request.tokens.end(), node.nameStart,
-                        [](const script_tokenizer::Token& token, const std::size_t offset) {
-                            return token.start < offset;
-                        });
+                    const auto name = script_tokenizer::LowerBoundByStart(request.tokens, node.nameStart);
                     const auto nameIndex = static_cast<std::size_t>(name - request.tokens.begin());
                     if (name != request.tokens.end() && name->start == node.nameStart &&
                         nameIndex + 1 < request.tokens.size() && request.tokens[nameIndex + 1].text == "(") {
@@ -49,17 +86,16 @@ namespace angelscript_lsp::source_structure {
             }
         }
 
-        void MergeCallArguments(std::vector<Node>& nodes, const std::vector<const Node*>& recoveredCalls) {
+        void MergeCallArguments(std::vector<Node>& nodes,
+                                const std::unordered_map<std::size_t, const Node*>& recoveredCalls) {
             for (auto& node : nodes) {
                 if (node.kind == NodeKind::Call && node.hasName &&
                     std::none_of(node.children.begin(), node.children.end(), [](const Node& child) {
                         return child.kind == NodeKind::Argument;
                     })) {
-                    const auto recovered = std::find_if(recoveredCalls.begin(), recoveredCalls.end(), [&](const Node* call) {
-                        return call->hasName && call->nameStart == node.nameStart && call->name == node.name;
-                    });
-                    if (recovered != recoveredCalls.end())
-                        for (const auto& child : (*recovered)->children)
+                    const auto recovered = recoveredCalls.find(node.nameStart);
+                    if (recovered != recoveredCalls.end() && recovered->second->name == node.name)
+                        for (const auto& child : recovered->second->children)
                             if (child.kind == NodeKind::Argument) node.children.push_back(child);
                 }
                 MergeCallArguments(node.children, recoveredCalls);
@@ -101,6 +137,60 @@ namespace angelscript_lsp::source_structure {
             }
         }
 
+        struct MergeNodeFacts {
+            std::vector<const Node*> calls;
+            std::vector<const Node*> namespaces;
+            std::vector<const Node*> classes;
+            std::vector<const Node*> interfaces;
+            std::vector<const Node*> enums;
+            std::vector<const Node*> variables;
+        };
+
+        void CollectMergeNodeFacts(const std::vector<Node>& nodes, MergeNodeFacts& facts) {
+            for (const auto& node : nodes) {
+                switch (node.kind) {
+                    case NodeKind::Call: facts.calls.push_back(&node); break;
+                    case NodeKind::Namespace: facts.namespaces.push_back(&node); break;
+                    case NodeKind::Class: facts.classes.push_back(&node); break;
+                    case NodeKind::Interface: facts.interfaces.push_back(&node); break;
+                    case NodeKind::Enum: facts.enums.push_back(&node); break;
+                    case NodeKind::Variable: facts.variables.push_back(&node); break;
+                    default: break;
+                }
+                CollectMergeNodeFacts(node.children, facts);
+            }
+        }
+
+        void FindFunctionAt(const std::vector<Node>& nodes, const std::size_t offset, const Node*& result) {
+            for (const auto& node : nodes) {
+                if (node.kind == NodeKind::Function && node.hasBodyRange &&
+                    node.bodyRange.start < node.bodyRange.end && node.bodyRange.start <= offset &&
+                    offset < node.bodyRange.end &&
+                    (!result || node.bodyRange.end - node.bodyRange.start <
+                                result->bodyRange.end - result->bodyRange.start))
+                    result = &node;
+                FindFunctionAt(node.children, offset, result);
+            }
+        }
+
+        void FindNestedCallAt(const std::vector<Node>& nodes, const std::size_t offset, const Node*& result) {
+            for (const auto& node : nodes) {
+                if (node.kind == NodeKind::Call && node.hasArgumentsRange &&
+                    offset >= node.argumentsRange.start && offset <= node.argumentsRange.end &&
+                    (!result || node.range.end - node.range.start < result->range.end - result->range.start))
+                    result = &node;
+                FindNestedCallAt(node.children, offset, result);
+            }
+        }
+
+        void CollectLocalDeclarations(const std::vector<Node>& nodes, std::vector<const Node*>& result) {
+            for (const auto& node : nodes) {
+                if (node.kind == NodeKind::Variable && node.hasName && node.hasScopeRange)
+                    result.push_back(&node);
+                CollectLocalDeclarations(node.children, result);
+            }
+        }
+
         void CollectRanges(const std::vector<Node>& nodes, const NodeKind kind, std::vector<ByteRange>& result) {
             for (const auto& node : nodes) {
                 if (node.kind == kind && node.hasRange && node.range.start < node.range.end)
@@ -110,8 +200,7 @@ namespace angelscript_lsp::source_structure {
         }
 
         bool Identifier(const script_tokenizer::Token& token) {
-            return token.tokenClass == asTC_IDENTIFIER && !token.text.empty() &&
-                   (std::isalpha(static_cast<unsigned char>(token.text.front())) || token.text.front() == '_');
+            return token.tokenClass == asTC_IDENTIFIER && string_utils::HasIdentifierStart(token.text);
         }
 
         bool HasReturnTypePrefix(const std::vector<script_tokenizer::Token>& tokens, const std::size_t nameIndex) {
@@ -180,19 +269,10 @@ namespace angelscript_lsp::source_structure {
             std::vector<Node> variables;
             for (;;) {
                 if (name + 1 >= tokens.size()) return false;
-                Node variable;
-                variable.kind = NodeKind::Variable;
-                variable.hasName = true;
-                variable.name = tokens[name].text;
-                variable.nameStart = tokens[name].start;
-                variable.hasRange = true;
-                variable.range = {tokens[name].start, tokens[name].end};
-                variable.type = type;
-                if (scope) {
-                    variable.hasScopeRange = true;
-                    variable.scopeRange = *scope;
-                    variable.ownerFunction = ownerFunction ? *ownerFunction : std::string{};
-                }
+                auto variable = MakeNamedVariable(tokens[name].text,
+                                                  {tokens[name].start, tokens[name].end}, type);
+                if (scope)
+                    SetLocalOwnership(variable, *scope, ownerFunction ? *ownerFunction : std::string_view{});
                 auto index = name + 1;
                 if (tokens[index].text == "(") {
                     const auto close = MatchingClose(tokens, index, "(", ")", request.matchingDelimiters);
@@ -208,7 +288,7 @@ namespace angelscript_lsp::source_structure {
                     while (index < tokens.size() && tokens[index].text != "," && tokens[index].text != ";") {
                         const auto& text = tokens[index].text;
                         if (text == "(" || text == "[" || text == "{") {
-                            const auto close = MatchingClose(tokens, index, text, text == "(" ? ")" : text == "[" ? "]" : "}",
+                            const auto close = MatchingClose(tokens, index, text, ClosingDelimiter(text),
                                                              request.matchingDelimiters);
                             if (close == tokens.size()) return false;
                             index = close + 1;
@@ -264,7 +344,7 @@ namespace angelscript_lsp::source_structure {
                        tokens[index].text != "{") {
                     if (tokens[index].text == "(" || tokens[index].text == "[") {
                         const auto close = MatchingClose(tokens, index, tokens[index].text,
-                            tokens[index].text == "(" ? ")" : "]", request.matchingDelimiters);
+                            ClosingDelimiter(tokens[index].text), request.matchingDelimiters);
                         if (close == tokens.size()) { index = tokens.size(); break; }
                         index = close + 1;
                     } else ++index;
@@ -301,7 +381,7 @@ namespace angelscript_lsp::source_structure {
                 }
                 if (tokens[begin].text == "(" || tokens[begin].text == "[") {
                     const auto close = MatchingClose(tokens, begin, tokens[begin].text,
-                        tokens[begin].text == "(" ? ")" : "]", request.matchingDelimiters);
+                        ClosingDelimiter(tokens[begin].text), request.matchingDelimiters);
                     begin = close < limit ? close + 1 : begin + 1;
                     continue;
                 }
@@ -316,47 +396,37 @@ namespace angelscript_lsp::source_structure {
             const auto open = nameIndex + 1;
             const auto close = MatchingClose(tokens, open, "(", ")", request.matchingDelimiters);
             if (close >= tokens.size()) return;
-            std::size_t parameterStart = open + 1;
-            std::size_t cursor = parameterStart;
-            int angleDepth = 0;
-            auto appendParameter = [&](const std::size_t end) {
+            auto appendParameter = [&](const std::size_t begin, const std::size_t end) {
                 auto parameterEnd = end;
-                for (auto index = parameterStart; index < end; ++index)
+                for (auto index = begin; index < end; ++index)
                     if (tokens[index].text == "=") { parameterEnd = index; break; }
-                const auto parameterName = TypeEnd(tokens, parameterStart);
+                const auto parameterName = TypeEnd(tokens, begin);
                 if (parameterName >= parameterEnd || !Identifier(tokens[parameterName])) return;
-                Node parameter;
-                parameter.kind = NodeKind::Variable;
-                parameter.hasName = true;
-                parameter.name = tokens[parameterName].text;
-                parameter.nameStart = tokens[parameterName].start;
-                parameter.hasRange = true;
-                parameter.range = {tokens[parameterName].start, tokens[parameterName].end};
-                parameter.type = request.source.substr(tokens[parameterStart].start,
-                    tokens[parameterName - 1].end - tokens[parameterStart].start);
+                const auto type = std::string_view(request.source).substr(tokens[begin].start,
+                    tokens[parameterName - 1].end - tokens[begin].start);
+                auto parameter = MakeNamedVariable(tokens[parameterName].text,
+                                                   {tokens[parameterName].start, tokens[parameterName].end}, type);
                 parameter.hasDeclarationRange = true;
-                parameter.declarationRange = {tokens[parameterStart].start, tokens[end - 1].end};
-                parameter.hasScopeRange = true;
-                parameter.scopeRange = scope;
-                parameter.ownerFunction = function.name;
+                parameter.declarationRange = {tokens[begin].start, tokens[end - 1].end};
+                SetLocalOwnership(parameter, scope, function.name);
                 parameter.ownerFunctionStart = function.nameStart;
                 function.children.push_back(std::move(parameter));
             };
-            for (; cursor <= close; ++cursor) {
-                const bool atEnd = cursor == close;
-                if (!atEnd && tokens[cursor].text == "<") ++angleDepth;
-                else if (!atEnd && tokens[cursor].text == ">" && angleDepth > 0) --angleDepth;
-                const bool comma = !atEnd && tokens[cursor].text == "," && angleDepth == 0;
-                if (atEnd || comma) {
-                    if (parameterStart < cursor) appendParameter(cursor);
-                    parameterStart = cursor + 1;
-                } else if (tokens[cursor].text == "(" || tokens[cursor].text == "[" || tokens[cursor].text == "{") {
-                    const auto closeText = tokens[cursor].text == "(" ? ")" : tokens[cursor].text == "[" ? "]" : "}";
-                    const auto nestedClose = MatchingClose(tokens, cursor, tokens[cursor].text, closeText,
-                                                           request.matchingDelimiters);
-                    if (nestedClose < close) cursor = nestedClose;
-                }
-            }
+            script_tokenizer::TopLevelSegmentOptions options;
+            options.brackets = true;
+            options.braces = true;
+            options.angleBrackets = true;
+            options.clampUnmatchedClosers = true;
+            options.skipMatchedGroups = true;
+            options.unmatchedGroupsAreTopLevel = true;
+            script_tokenizer::ForEachTopLevelSegment(
+                tokens, open + 1, close, ",", options,
+                [&](const std::size_t begin, const std::size_t end, const bool) {
+                    if (begin < end) appendParameter(begin, end);
+                }, script_tokenizer::AnyAngleOpen{}, [&](const std::size_t opening, std::size_t) {
+                    return MatchingClose(tokens, opening, tokens[opening].text,
+                                         ClosingDelimiter(tokens[opening].text), request.matchingDelimiters);
+                });
         }
 
         void ParseNamedScopes(const ParseRequest& request, std::vector<Node>& output) {
@@ -404,11 +474,15 @@ namespace angelscript_lsp::source_structure {
             }
         }
 
+        bool IsValidRange(const ByteRange& range, const std::size_t sourceSize) {
+            return range.start <= range.end && range.end <= sourceSize;
+        }
+
         bool IsUsable(const std::vector<Node>& nodes, const std::size_t sourceSize) {
             for (const auto& node : nodes) {
-                if (node.hasRange && (node.range.start > node.range.end || node.range.end > sourceSize)) return false;
-                if (node.hasDeclarationRange && (node.declarationRange.start > node.nameStart ||
-                    node.declarationRange.end > sourceSize || node.nameStart > node.declarationRange.end ||
+                if (node.hasRange && !IsValidRange(node.range, sourceSize)) return false;
+                if (node.hasDeclarationRange && (!IsValidRange(node.declarationRange, sourceSize) ||
+                    node.declarationRange.start > node.nameStart || node.nameStart > node.declarationRange.end ||
                     node.name.size() > node.declarationRange.end - node.nameStart)) return false;
                 if (node.kind == NodeKind::Function) {
                     if (!node.hasName || !node.hasRange || node.nameStart > sourceSize ||
@@ -421,12 +495,8 @@ namespace angelscript_lsp::source_structure {
                      node.nameStart > sourceSize || node.name.size() > sourceSize - node.nameStart ||
                      node.nameStart + node.name.size() != node.range.end))
                     return false;
-                if (node.hasBodyRange && (node.bodyRange.start > node.bodyRange.end ||
-                                          node.bodyRange.end > sourceSize))
-                    return false;
-                if (node.hasScopeRange && (node.scopeRange.start > node.scopeRange.end ||
-                                           node.scopeRange.end > sourceSize))
-                    return false;
+                if (node.hasBodyRange && !IsValidRange(node.bodyRange, sourceSize)) return false;
+                if (node.hasScopeRange && !IsValidRange(node.scopeRange, sourceSize)) return false;
                 if (node.hasArgumentsRange && (node.argumentsRange.start > node.argumentsRange.end ||
                                                node.argumentsRange.end > sourceSize))
                     return false;
@@ -436,7 +506,47 @@ namespace angelscript_lsp::source_structure {
         }
     }
 
-    Document TokenParser::Parse(const ParseRequest& request) const {
+    static std::size_t FunctionNameTokenIndex(const ParseRequest& request, const Node& function) {
+        const auto& tokens = request.tokens;
+        if (!function.hasName || !function.hasRange) return tokens.size();
+        const auto name = script_tokenizer::LowerBoundByStart(tokens, function.nameStart);
+        if (name != tokens.end() && name->start == function.nameStart && name->text == function.name)
+            return static_cast<std::size_t>(name - tokens.begin());
+
+        auto candidate = script_tokenizer::LowerBoundByStart(tokens, function.range.start);
+        for (auto index = static_cast<std::size_t>(candidate - tokens.begin());
+             index + 1 < tokens.size() && tokens[index].start < function.range.end; ++index) {
+            if (tokens[index].text != function.name || tokens[index + 1].text != "(") continue;
+            const auto close = MatchingClose(tokens, index + 1, "(", ")", request.matchingDelimiters);
+            if (close < tokens.size() && FunctionTerminatorAfterParameters(tokens, close) < tokens.size())
+                return index;
+        }
+        return tokens.size();
+    }
+
+    static void ParseFunctionLocals(const ParseRequest& request, const Node& function,
+                                    const std::size_t nameIndex, std::vector<Node>& output) {
+        const auto& tokens = request.tokens;
+        if (nameIndex + 1 >= tokens.size() || tokens[nameIndex + 1].text != "(") return;
+        const auto close = MatchingClose(tokens, nameIndex + 1, "(", ")", request.matchingDelimiters);
+        if (close == tokens.size()) return;
+        const auto after = FunctionTerminatorAfterParameters(tokens, close);
+        if (after == tokens.size()) return;
+
+        Node owner;
+        owner.name = function.name;
+        owner.nameStart = tokens[nameIndex].start;
+        const ByteRange scope{tokens[after].start, function.range.end};
+        ParseParameters(request, nameIndex, owner, scope);
+        if (tokens[after].text == "{") {
+            const auto bodyClose = MatchingClose(tokens, after, "{", "}", request.matchingDelimiters);
+            ParseLocalScopes(request, after + 1, bodyClose, scope, function.name, owner.nameStart, owner.children);
+        }
+        for (auto& local : owner.children) output.push_back(std::move(local));
+    }
+
+    static Document ParseTokenDocument(const ParseRequest& request, const Document* primary,
+                                       const bool callsOnly = false) {
         const auto& source = request.maskedSource;
         const auto& tokens = request.tokens;
         const auto& matchingDelimiters = request.matchingDelimiters;
@@ -450,62 +560,72 @@ namespace angelscript_lsp::source_structure {
             root.hasRange = true;
             root.range = {tokens.front().start, tokens.back().end};
         }
-        for (std::size_t nameIndex = 0; nameIndex + 1 < tokens.size(); ++nameIndex) {
-            if (tokens[nameIndex].tokenClass != asTC_IDENTIFIER || tokens[nameIndex + 1].text != "(" ||
-                !HasReturnTypePrefix(tokens, nameIndex)) continue;
-            const auto close = MatchingClose(tokens, nameIndex + 1, "(", ")", matchingDelimiters);
-            if (close == tokens.size()) continue;
-            auto after = close + 1;
-            while (after < tokens.size() && (tokens[after].text == "const" || tokens[after].text == "override" ||
-                                             tokens[after].text == "final"))
-                ++after;
-            if (after >= tokens.size() || (tokens[after].text != "{" && tokens[after].text != ";")) continue;
-
-            Node function;
-            function.kind = NodeKind::Function;
-            function.hasName = true;
-            function.name = tokens[nameIndex].text;
-            function.nameStart = tokens[nameIndex].start;
-            function.hasRange = true;
-            function.range.start = DeclarationStart(tokens, nameIndex);
-            const auto bodyClose = tokens[after].text == "{"
-                                       ? MatchingClose(tokens, after, "{", "}", matchingDelimiters)
-                                       : tokens.size();
-            function.range.end = tokens[after].text == "{"
-                                     ? (bodyClose < tokens.size() ? tokens[bodyClose].end
-                                                                  : source.size())
-                                     : tokens[after].end;
-            function.hasBodyRange = true;
-            function.bodyRange.start = tokens[after].end;
-            function.bodyRange.end = function.range.end;
-            const ByteRange scope = {tokens[after].start, function.range.end};
-            ParseParameters(request, nameIndex, function, scope);
-            if (tokens[after].text == "{") {
-                const auto localEnd = bodyClose < tokens.size() ? bodyClose : tokens.size();
-                ParseLocalScopes(request, after + 1, localEnd, scope, function.name, function.nameStart,
-                                 function.children);
+        std::unordered_set<std::size_t> functionNameStarts;
+        if (primary) {
+            std::vector<const Node*> functions;
+            CollectNodes(primary->roots, NodeKind::Function, functions);
+            for (const auto* function : functions) {
+                if (!function->hasName) continue;
+                const auto nameIndex = FunctionNameTokenIndex(request, *function);
+                if (nameIndex == tokens.size()) continue;
+                functionNameStarts.insert(tokens[nameIndex].start);
+                ParseFunctionLocals(request, *function, nameIndex, root.children);
             }
-            root.children.push_back(std::move(function));
+        } else {
+            for (std::size_t nameIndex = 0; nameIndex + 1 < tokens.size(); ++nameIndex) {
+                if (tokens[nameIndex].tokenClass != asTC_IDENTIFIER || tokens[nameIndex + 1].text != "(" ||
+                    !HasReturnTypePrefix(tokens, nameIndex)) continue;
+                const auto close = MatchingClose(tokens, nameIndex + 1, "(", ")", matchingDelimiters);
+                if (close == tokens.size()) continue;
+                const auto after = FunctionTerminatorAfterParameters(tokens, close);
+                if (after == tokens.size()) continue;
+
+                Node function;
+                function.kind = NodeKind::Function;
+                function.hasName = true;
+                function.name = tokens[nameIndex].text;
+                function.nameStart = tokens[nameIndex].start;
+                function.hasRange = true;
+                function.range.start = DeclarationStart(tokens, nameIndex);
+                const auto bodyClose = tokens[after].text == "{"
+                                           ? MatchingClose(tokens, after, "{", "}", matchingDelimiters)
+                                           : tokens.size();
+                function.range.end = tokens[after].text == "{"
+                                         ? (bodyClose < tokens.size() ? tokens[bodyClose].end
+                                                                      : source.size())
+                                         : tokens[after].end;
+                function.hasBodyRange = true;
+                function.bodyRange.start = tokens[after].end;
+                function.bodyRange.end = function.range.end;
+                const ByteRange scope = {tokens[after].start, function.range.end};
+                ParseParameters(request, nameIndex, function, scope);
+                if (tokens[after].text == "{") {
+                    const auto localEnd = bodyClose < tokens.size() ? bodyClose : tokens.size();
+                    ParseLocalScopes(request, after + 1, localEnd, scope, function.name, function.nameStart,
+                                     function.children);
+                }
+                functionNameStarts.insert(function.nameStart);
+                root.children.push_back(std::move(function));
+            }
         }
 
-        for (std::size_t index = 0; index < tokens.size(); ++index) {
-            if (tokens[index].text != "{") continue;
-            const auto close = MatchingClose(tokens, index, "{", "}", matchingDelimiters);
-            Node block;
-            block.kind = NodeKind::StatementBlock;
-            block.hasRange = true;
-            block.range = {tokens[index].start, close < tokens.size() ? tokens[close].end : source.size()};
-            block.hasBodyRange = true;
-            block.bodyRange = {tokens[index].end, close < tokens.size() ? tokens[close].start : source.size()};
-            root.children.push_back(std::move(block));
+        if (!primary && !callsOnly) {
+            for (std::size_t index = 0; index < tokens.size(); ++index) {
+                if (tokens[index].text != "{") continue;
+                const auto close = MatchingClose(tokens, index, "{", "}", matchingDelimiters);
+                Node block;
+                block.kind = NodeKind::StatementBlock;
+                block.hasRange = true;
+                block.range = {tokens[index].start, close < tokens.size() ? tokens[close].end : source.size()};
+                block.hasBodyRange = true;
+                block.bodyRange = {tokens[index].end, close < tokens.size() ? tokens[close].start : source.size()};
+                root.children.push_back(std::move(block));
+            }
         }
 
         for (std::size_t nameIndex = 0; nameIndex + 1 < tokens.size(); ++nameIndex) {
             if (tokens[nameIndex].tokenClass != asTC_IDENTIFIER || tokens[nameIndex + 1].text != "(") continue;
-            const auto isDeclaration = std::any_of(root.children.begin(), root.children.end(), [&](const Node& node) {
-                return node.kind == NodeKind::Function && node.nameStart == tokens[nameIndex].start;
-            });
-            if (isDeclaration) continue;
+            if (functionNameStarts.contains(tokens[nameIndex].start)) continue;
 
             const auto open = nameIndex + 1;
             const auto close = MatchingClose(tokens, open, "(", ")", matchingDelimiters);
@@ -522,11 +642,13 @@ namespace angelscript_lsp::source_structure {
             call.argumentsRange = {tokens[open].end,
                                    close < tokens.size() ? tokens[close].start : source.size()};
 
-            auto argumentStart = open + 1;
-            auto emptyArgumentOffset = tokens[open].end;
             auto argumentIndex = std::size_t{0};
-            auto addArgument = [&](const std::size_t argumentEnd, const bool forceEmpty) {
+            auto addArgument = [&](const std::size_t argumentStart, const std::size_t argumentEnd,
+                                   const bool forceEmpty) {
                 if (argumentStart < argumentEnd || forceEmpty) {
+                    const auto emptyArgumentOffset = argumentStart > open + 1
+                        ? tokens[argumentStart - 1].end
+                        : tokens[open].end;
                     Node argument;
                     argument.kind = NodeKind::Argument;
                     argument.hasRange = true;
@@ -536,27 +658,34 @@ namespace angelscript_lsp::source_structure {
                     ++argumentIndex;
                 }
             };
-            for (auto cursor = open + 1; cursor < endIndex; ++cursor) {
-                const auto& text = tokens[cursor].text;
-                if (text == "(" || text == "[" || text == "{") {
-                    const auto closeText = text == "(" ? ")" : text == "[" ? "]" : "}";
-                    const auto nestedClose = MatchingClose(tokens, cursor, text, closeText, matchingDelimiters);
-                    if (nestedClose < endIndex) cursor = nestedClose;
-                } else if (text == ",") {
-                    addArgument(cursor, true);
-                    argumentStart = cursor + 1;
-                    emptyArgumentOffset = tokens[cursor].end;
-                }
-            }
-            addArgument(endIndex, argumentIndex > 0);
+            script_tokenizer::TopLevelSegmentOptions options;
+            options.brackets = true;
+            options.braces = true;
+            options.clampUnmatchedClosers = true;
+            options.skipMatchedGroups = true;
+            options.unmatchedGroupsAreTopLevel = true;
+            script_tokenizer::ForEachTopLevelSegment(
+                tokens, open + 1, endIndex, ",", options,
+                [&](const std::size_t begin, const std::size_t end, const bool hasSeparator) {
+                    addArgument(begin, end, hasSeparator || argumentIndex > 0);
+                }, script_tokenizer::AnyAngleOpen{}, [&](const std::size_t opening, std::size_t) {
+                    return MatchingClose(tokens, opening, tokens[opening].text,
+                                         ClosingDelimiter(tokens[opening].text), matchingDelimiters);
+                });
             root.children.push_back(std::move(call));
         }
 
         ParseNamedScopes(request, root.children);
-        std::size_t scopeIndex = 0;
-        ParseVariableScopes(request, scopeIndex, root.children);
+        if (!primary && !callsOnly) {
+            std::size_t scopeIndex = 0;
+            ParseVariableScopes(request, scopeIndex, root.children);
+        }
         document.roots.push_back(std::move(root));
         return document;
+    }
+
+    Document TokenParser::Parse(const ParseRequest& request) const {
+        return ParseTokenDocument(request, nullptr);
     }
 
     Document ParseWithFallback(const ParseRequest& request, const Parser& primary, const Parser& fallback) {
@@ -571,44 +700,53 @@ namespace angelscript_lsp::source_structure {
         auto document = parser_adapter::EngineParser{}.Parse(request);
         if (!IsUsable(document, request.source.size())) return tokenParser.Parse(request);
         NormalizeCallRanges(document.roots, request);
-        const auto tolerant = tokenParser.Parse(request);
-        std::vector<const Node*> recoveredCalls;
-        CollectNodes(tolerant.roots, NodeKind::Call, recoveredCalls);
-        MergeCallArguments(document.roots, recoveredCalls);
-        for (const auto kind : {NodeKind::StatementBlock, NodeKind::Call, NodeKind::Namespace, NodeKind::Class,
-                                NodeKind::Interface, NodeKind::Enum}) {
-            std::vector<const Node*> existing;
-            std::vector<const Node*> recovered;
-            struct NodeIdentity {
-                std::size_t start;
-                std::size_t end;
-                std::string name;
-            };
-            std::vector<NodeIdentity> identities;
-            CollectNodes(document.roots, kind, existing);
-            CollectNodes(tolerant.roots, kind, recovered);
-            for (const auto* node : existing)
-                identities.push_back({node->range.start, node->range.end, node->name});
-            for (const auto* candidate : recovered) {
-                const auto duplicate = std::any_of(identities.begin(), identities.end(), [&](const NodeIdentity& node) {
-                    return node.start == candidate->range.start && node.end == candidate->range.end &&
-                           node.name == candidate->name;
-                });
-                if (!duplicate) {
-                    document.roots.front().children.push_back(*candidate);
-                    identities.push_back({candidate->range.start, candidate->range.end, candidate->name});
-                }
-            }
-        }
-        std::vector<std::size_t> existingLocalStarts;
-        for (const auto* existing : LocalDeclarations(document)) existingLocalStarts.push_back(existing->nameStart);
-        for (const auto* candidate : LocalDeclarations(tolerant)) {
-            if (std::find(existingLocalStarts.begin(), existingLocalStarts.end(), candidate->nameStart) ==
-                existingLocalStarts.end()) {
-                document.roots.front().children.push_back(*candidate);
-                existingLocalStarts.push_back(candidate->nameStart);
-            }
-        }
+        const auto tolerant = ParseTokenDocument(request, &document, true);
+        MergeNodeFacts recovered;
+        CollectMergeNodeFacts(tolerant.roots, recovered);
+        MergeNodeFacts existing;
+        CollectMergeNodeFacts(document.roots, existing);
+        std::unordered_set<std::size_t> existingVariableStarts;
+        existingVariableStarts.reserve(existing.variables.size() + recovered.variables.size());
+        for (const auto* variable : existing.variables)
+            if (variable->hasName) existingVariableStarts.insert(variable->nameStart);
+        std::unordered_set<std::size_t> existingScopeStarts;
+        const auto addExistingScopeStarts = [&](const std::vector<const Node*>& scopes) {
+            for (const auto* scope : scopes)
+                if (scope->hasName) existingScopeStarts.insert(scope->nameStart);
+        };
+        addExistingScopeStarts(existing.namespaces);
+        addExistingScopeStarts(existing.classes);
+        addExistingScopeStarts(existing.interfaces);
+        addExistingScopeStarts(existing.enums);
+        std::unordered_set<std::size_t> existingCallStarts;
+        existingCallStarts.reserve(existing.calls.size() + recovered.calls.size());
+        for (const auto* call : existing.calls)
+            if (call->hasName) existingCallStarts.insert(call->nameStart);
+        if (!document.roots.empty())
+            document.roots.front().children.reserve(document.roots.front().children.size() + recovered.calls.size() +
+                                                    recovered.namespaces.size() + recovered.classes.size() +
+                                                    recovered.interfaces.size() + recovered.enums.size() +
+                                                    recovered.variables.size());
+        const auto appendMissingScopes = [&](const std::vector<const Node*>& scopes) {
+            for (const auto* scope : scopes)
+                if (scope->hasName && existingScopeStarts.insert(scope->nameStart).second)
+                    document.roots.front().children.push_back(*scope);
+        };
+        appendMissingScopes(recovered.namespaces);
+        appendMissingScopes(recovered.classes);
+        appendMissingScopes(recovered.interfaces);
+        appendMissingScopes(recovered.enums);
+        for (const auto* local : recovered.variables)
+            if (local->hasName && local->hasScopeRange && existingVariableStarts.insert(local->nameStart).second)
+                document.roots.front().children.push_back(*local);
+        std::unordered_map<std::size_t, const Node*> recoveredCallsByStart;
+        recoveredCallsByStart.reserve(recovered.calls.size());
+        for (const auto* call : recovered.calls)
+            if (call->hasName) recoveredCallsByStart.try_emplace(call->nameStart, call);
+        MergeCallArguments(document.roots, recoveredCallsByStart);
+        for (const auto* call : recovered.calls)
+            if (call->hasName && existingCallStarts.insert(call->nameStart).second)
+                document.roots.front().children.push_back(*call);
         return document;
 #else
         return tokenParser.Parse(request);
@@ -631,31 +769,21 @@ namespace angelscript_lsp::source_structure {
         return result;
     }
 
+    bool IsParameter(const Document& document, const Node& variable) {
+        if (variable.kind != NodeKind::Variable || variable.ownerFunction.empty()) return false;
+        const auto* function = FindFunction(document, variable.ownerFunctionStart, variable.ownerFunction);
+        return function && function->hasBodyRange && variable.nameStart < function->bodyRange.start;
+    }
+
     const Node* FunctionAt(const Document& document, const std::size_t offset) {
-        std::vector<const Node*> functions;
-        if (document.parsed) CollectNodes(document.roots, NodeKind::Function, functions);
         const Node* result = nullptr;
-        for (const auto* function : functions) {
-            if (!function->hasBodyRange || function->bodyRange.start >= function->bodyRange.end ||
-                offset < function->bodyRange.start || offset >= function->bodyRange.end)
-                continue;
-            if (!result || function->bodyRange.end - function->bodyRange.start <
-                           result->bodyRange.end - result->bodyRange.start)
-                result = function;
-        }
+        if (document.parsed) FindFunctionAt(document.roots, offset, result);
         return result;
     }
 
     const Node* FindCallAt(const Document& document, const std::size_t offset, std::size_t* activeArgument) {
-        std::vector<const Node*> calls;
-        CollectNodes(document.roots, NodeKind::Call, calls);
         const Node* result = nullptr;
-        for (const auto* call : calls) {
-            if (!call->hasArgumentsRange || offset < call->argumentsRange.start || offset > call->argumentsRange.end)
-                continue;
-            if (!result || call->range.end - call->range.start < result->range.end - result->range.start)
-                result = call;
-        }
+        if (document.parsed) FindNestedCallAt(document.roots, offset, result);
         if (result && activeArgument) {
             std::size_t index = 0;
             bool hasArguments = false;
@@ -687,14 +815,7 @@ namespace angelscript_lsp::source_structure {
 
     std::vector<const Node*> LocalDeclarations(const Document& document) {
         std::vector<const Node*> result;
-        std::function<void(const std::vector<Node>&)> collect = [&](const std::vector<Node>& nodes) {
-            for (const auto& node : nodes) {
-                if (node.kind == NodeKind::Variable && node.hasName && node.hasScopeRange)
-                    result.push_back(&node);
-                collect(node.children);
-            }
-        };
-        if (document.parsed) collect(document.roots);
+        if (document.parsed) CollectLocalDeclarations(document.roots, result);
         return result;
     }
 

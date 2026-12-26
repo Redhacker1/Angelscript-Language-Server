@@ -4,14 +4,26 @@
 #include "analysis_engine.h"
 #include "analysis_json.h"
 #include "jsonxx.h"
+#include "lsp_document_store.h"
+#include "lsp_protocol.h"
+#include "lsp_symbol_index.h"
+#include "path_utils.h"
+#include "string_utils.h"
+#include "compiler/lexical_symbols.h"
 #include "compiler/source_index.h"
 #include "compiler/source_structure.h"
+#include "features/text_document.h"
+#include "features/signature_help.h"
+#include "features/semantic_tokens.h"
 #include "script_tokenizer.h"
 
 #include <algorithm>
-#include <cctype>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -19,16 +31,29 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <unordered_set>
+#include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace {
     namespace fs = std::filesystem;
+    namespace path_utils = angelscript_lsp::path_utils;
+    using path_utils::PathFromUri;
+    using path_utils::UriFromPath;
+    using Document = angelscript_lsp::document_store::Document;
+    using DocumentSourceIndex = angelscript_lsp::document_store::SourceIndex;
+    using ReceiverDeclaration = angelscript_lsp::document_store::ReceiverDeclaration;
+    using ConversionHint = angelscript_lsp::features::text_document::ConversionHint;
     using script_tokenizer::Token;
     using script_tokenizer::Tokenize;
 
@@ -42,33 +67,38 @@ namespace {
             std::cerr << "[AngelScript LSP] " << message << '\n' << std::flush;
     }
 
-    constexpr std::size_t MaximumMessageSize = 64 * 1024 * 1024;
 
     using Position = angelscript_lsp::source_index::Position;
 
-    struct DocumentSourceIndex;
+    bool IsCallable(const std::string_view kind) {
+        return kind == "function" || kind == "method";
+    }
 
-    struct Document {
-        std::string uri;
-        std::string path;
-        std::string text;
-        int version = 0;
-        bool analysisCurrent = false;
-        mutable std::shared_ptr<const DocumentSourceIndex> sourceIndex;
+    bool PositionInHalfOpenRange(const Position &position, const Position &start, const Position &end) {
+        return std::tie(position.line, position.character) >= std::tie(start.line, start.character) &&
+               std::tie(position.line, position.character) < std::tie(end.line, end.character);
+    }
+
+    struct TypeConsensus {
+        std::string type;
+        bool ambiguous = false;
+
+        void Add(const std::string &candidate) {
+            if (candidate.empty()) return;
+            if (!type.empty() && type != candidate) ambiguous = true;
+            type = candidate;
+        }
     };
 
-    struct ConversionHint {
-        std::string path;
-        std::size_t offset = 0;
-        std::string targetType;
-    };
 
     struct Symbol : AnalysisSymbol {
         bool sourceIndexed = false;
+        std::string pathKey;
 
         Symbol() = default;
         Symbol(AnalysisSymbol&& analysis, const bool isSourceIndexed)
-            : AnalysisSymbol(std::move(analysis)), sourceIndexed(isSourceIndexed) {
+            : AnalysisSymbol(std::move(analysis)), sourceIndexed(isSourceIndexed),
+              pathKey(path_utils::Key(fs::path(path))) {
         }
     };
 
@@ -80,6 +110,10 @@ namespace {
     std::string JsonQuote(const std::string &value) {
         return analysis_json::Quote(value);
     }
+
+    using analysis_json::LocationJson;
+    using analysis_json::PositionJson;
+    using analysis_json::RangeJson;
 
     template<typename Object>
     std::string StringField(const Object &object, const std::string &key, const std::string &fallback = {}) {
@@ -98,147 +132,14 @@ namespace {
         return object.template has<jsonxx::Boolean>(key) ? object.template get<jsonxx::Boolean>(key) : fallback;
     }
 
+    bool SupportsMarkdown(const jsonxx::Array &formats) {
+        for (unsigned int index = 0; index < formats.size(); ++index)
+            if (formats.has<jsonxx::String>(index) && formats.get<jsonxx::String>(index) == "markdown") return true;
+        return false;
+    }
+
     std::string Lower(std::string value) {
-        std::ranges::transform(value, value.begin(), [](const unsigned char character) {
-            return static_cast<char>(std::tolower(character));
-        });
-        return value;
-    }
-
-    std::string PercentDecode(const std::string &value) {
-        std::string result;
-        result.reserve(value.size());
-        for (std::size_t index = 0; index < value.size(); ++index) {
-            if (value[index] == '%' && index + 2 < value.size()) {
-                auto hex = [](const char character) -> int {
-                    if (character >= '0' && character <= '9') return character - '0';
-                    if (character >= 'a' && character <= 'f') return character - 'a' + 10;
-                    if (character >= 'A' && character <= 'F') return character - 'A' + 10;
-                    return -1;
-                };
-                const int high = hex(value[index + 1]);
-                const int low = hex(value[index + 2]);
-                if (high >= 0 && low >= 0) {
-                    result.push_back(static_cast<char>((high << 4) | low));
-                    index += 2;
-                    continue;
-                }
-            }
-            result.push_back(value[index]);
-        }
-        return result;
-    }
-
-    std::string PathFromUri(std::string uri) {
-        constexpr char prefix[] = "file://";
-        if (uri.compare(0, sizeof(prefix) - 1, prefix) == 0)
-            uri.erase(0, sizeof(prefix) - 1);
-        uri = PercentDecode(uri);
-#ifdef _WIN32
-        std::replace(uri.begin(), uri.end(), '/', '\\');
-        if (uri.size() >= 3 && uri[0] == '\\' && std::isalpha(static_cast<unsigned char>(uri[1])) && uri[2] == ':')
-            uri.erase(uri.begin());
-#else
-        if (uri.empty() || uri.front() != '/')
-            uri.insert(uri.begin(), '/');
-#endif
-        return fs::path(uri).lexically_normal().string();
-    }
-
-    std::string UriFromPath(std::string path) {
-        std::ranges::replace(path, '\\', '/');
-#ifdef _WIN32
-        if (path.size() >= 2 && path[1] == ':')
-            path.insert(path.begin(), '/');
-#else
-        if (path.empty() || path.front() != '/')
-            path.insert(path.begin(), '/');
-#endif
-        std::ostringstream uri;
-        uri << "file://";
-        constexpr char hex[] = "0123456789ABCDEF";
-        for (const unsigned char character: path) {
-            if (std::isalnum(character) || character == '/' || character == ':' || character == '-' || character == '_'
-                ||
-                character == '.' || character == '~')
-                uri << static_cast<char>(character);
-            else
-                uri << '%' << hex[character >> 4] << hex[character & 15];
-        }
-        return uri.str();
-    }
-
-    std::size_t Utf8CharacterSize(const unsigned char lead) {
-        if ((lead & 0x80) == 0) return 1;
-        if ((lead & 0xE0) == 0xC0) return 2;
-        if ((lead & 0xF0) == 0xE0) return 3;
-        if ((lead & 0xF8) == 0xF0) return 4;
-        return 1;
-    }
-
-    std::size_t Utf16Length(const std::string &text, const std::size_t begin, const std::size_t end) {
-        std::size_t length = 0;
-        for (std::size_t index = begin; index < end;) {
-            const auto size = std::min(Utf8CharacterSize(static_cast<unsigned char>(text[index])), end - index);
-            length += size == 4 ? 2 : 1;
-            index += size;
-        }
-        return length;
-    }
-
-    std::size_t Utf16LengthForByteColumn(const std::string &text, std::size_t byteColumn) {
-        byteColumn = std::min(byteColumn, text.size());
-        std::size_t length = 0;
-        for (std::size_t index = 0; index < byteColumn;) {
-            const auto size = Utf8CharacterSize(static_cast<unsigned char>(text[index]));
-            if (index + size > byteColumn) break;
-            length += size == 4 ? 2 : 1;
-            index += size;
-        }
-        return length;
-    }
-
-    std::size_t LineStart(const std::string &text, std::size_t line) {
-        std::size_t start = 0;
-        while (line-- > 0) {
-            const auto newline = text.find('\n', start);
-            if (newline == std::string::npos)
-                return text.size();
-            start = newline + 1;
-        }
-        return start;
-    }
-
-    std::size_t LineEnd(const std::string &text, const std::size_t start) {
-        auto end = text.find('\n', start);
-        if (end == std::string::npos)
-            end = text.size();
-        if (end > start && text[end - 1] == '\r')
-            --end;
-        return end;
-    }
-
-    std::size_t OffsetAt(const std::string &text, const Position &position) {
-        const auto start = LineStart(text, position.line);
-        const auto end = LineEnd(text, start);
-        std::size_t offset = start;
-        std::size_t units = 0;
-        while (offset < end && units < position.character) {
-            const auto size = std::min(Utf8CharacterSize(static_cast<unsigned char>(text[offset])), end - offset);
-            const std::size_t nextUnits = size == 4 ? 2 : 1;
-            if (units + nextUnits > position.character)
-                break;
-            units += nextUnits;
-            offset += size;
-        }
-        return offset;
-    }
-
-    Position PositionAt(const std::string &text, std::size_t offset) {
-        offset = std::min(offset, text.size());
-        const auto line = static_cast<std::size_t>(std::count(text.begin(), text.begin() + offset, '\n'));
-        const auto start = LineStart(text, line);
-        return {.line = line, .character = Utf16Length(text, start, offset)};
+        return angelscript_lsp::string_utils::Lowered(std::move(value));
     }
 
     Position ReadPosition(const jsonxx::Object &object) {
@@ -248,24 +149,27 @@ namespace {
         };
     }
 
+    std::optional<std::pair<Position, Position>> ReadRange(const jsonxx::Object &object) {
+        if (!object.has<jsonxx::Object>("start") || !object.has<jsonxx::Object>("end")) return std::nullopt;
+        return std::make_pair(ReadPosition(object.get<jsonxx::Object>("start")),
+                              ReadPosition(object.get<jsonxx::Object>("end")));
+    }
+
+    using analysis_json::AppendArraySeparator;
+
+    void AppendJsonArraySeparator(std::string &output, bool &first) {
+        AppendArraySeparator(output, first);
+    }
+
     std::size_t OffsetAt(const DocumentSourceIndex &sourceIndex, const Position &position);
     std::size_t IdentifierTokenAt(const DocumentSourceIndex &sourceIndex, std::size_t offset);
 
-    std::size_t ClosingBrace(const std::string &code, const std::size_t open) {
-        int depth = 1;
-        for (std::size_t index = open + 1; index < code.size(); ++index) {
-            if (code[index] == '{') ++depth;
-            else if (code[index] == '}' && --depth == 0) return index + 1;
-        }
-        return code.size();
-    }
-
     bool IdentifierStart(const unsigned char ch) {
-        return std::isalpha(ch) || ch == '_';
+        return angelscript_lsp::string_utils::IsIdentifierStart(static_cast<char>(ch));
     }
 
     bool IdentifierPart(const unsigned char ch) {
-        return std::isalnum(ch) || ch == '_';
+        return angelscript_lsp::string_utils::IsIdentifierPart(static_cast<char>(ch));
     }
 
     bool IsIdentifier(const Token &token) {
@@ -310,6 +214,17 @@ namespace {
         return index;
     }
 
+    std::size_t DeclarationPrefixNameIndex(const std::vector<Token> &tokens, const std::size_t index) {
+        if (index >= tokens.size() ||
+            (index && tokens[index - 1].text != ";" && tokens[index - 1].text != "{" &&
+             tokens[index - 1].text != "}" && tokens[index - 1].text != "(" && tokens[index - 1].text != ","))
+            return tokens.size();
+        const auto nameIndex = EndOfType(tokens, index);
+        if (nameIndex <= index || nameIndex + 1 >= tokens.size() || !IsIdentifier(tokens[nameIndex]))
+            return tokens.size();
+        return nameIndex;
+    }
+
     std::string DeclaredType(const std::vector<Token> &tokens, std::size_t begin, const std::size_t end,
                              const bool unwrapArray) {
         while (begin < end && (tokens[begin].text == "const" || tokens[begin].text == "shared" ||
@@ -343,93 +258,36 @@ namespace {
         return DeclaredType(tokens, 0, tokens.size(), unwrapArray);
     }
 
-    struct ArgumentTokenRanges {
-        std::vector<std::pair<std::size_t, std::size_t>> ranges;
-        std::size_t closingIndex = 0;
-        std::size_t separators = 0;
-        bool closed = false;
-    };
-
-    template<typename IsTemplateOpen>
-    ArgumentTokenRanges SplitArguments(const std::vector<Token>& tokens, const std::size_t openIndex,
-                                       const std::size_t end, IsTemplateOpen isTemplateOpen) {
-        ArgumentTokenRanges result;
-        result.closingIndex = std::min(end, tokens.size());
-        if (openIndex >= result.closingIndex || tokens[openIndex].text != "(") return result;
-        int outerParentheses = 1;
-        for (auto index = openIndex + 1; index < result.closingIndex; ++index) {
-            if (tokens[index].text == "(") ++outerParentheses;
-            else if (tokens[index].text == ")" && --outerParentheses == 0) {
-                result.closingIndex = index;
-                result.closed = true;
-                break;
-            }
-        }
-        auto argumentStart = openIndex + 1;
-        int parentheses = 0;
-        int brackets = 0;
-        int braces = 0;
-        int angles = 0;
-        for (auto index = argumentStart; index < result.closingIndex; ++index) {
-            const auto& text = tokens[index].text;
-            if (text == "," && parentheses == 0 && brackets == 0 && braces == 0 && angles == 0) {
-                result.ranges.emplace_back(argumentStart, index);
-                ++result.separators;
-                argumentStart = index + 1;
-                continue;
-            }
-            if (text == "(") ++parentheses;
-            else if (text == ")") --parentheses;
-            else if (text == "[") ++brackets;
-            else if (text == "]") --brackets;
-            else if (text == "{") ++braces;
-            else if (text == "}") --braces;
-            else if (text == "<" && isTemplateOpen(tokens, index, result.closingIndex)) ++angles;
-            else if (text == ">" && angles > 0) --angles;
-            else if (text == ">>" && angles > 0) angles = std::max(0, angles - 2);
-        }
-        if (argumentStart < result.closingIndex)
-            result.ranges.emplace_back(argumentStart, result.closingIndex);
-        return result;
-    }
-
-    struct ReceiverDeclaration {
-        std::string name;
-        std::string type;
-        std::string elementType;
-        std::string displayType;
-        std::size_t start;
-        std::size_t scopeEnd;
-        int functionRow;
-        std::string functionName;
-    };
-
-    std::vector<ReceiverDeclaration> ReceiverDeclarations(const std::vector<Token> &tokens,
-                                                           const std::vector<std::size_t> &functionNameTokens,
-                                                           const std::vector<std::size_t> &braceEndOffsets,
-                                                           const std::string &source) {
+    std::vector<ReceiverDeclaration> ReceiverDeclarations(const angelscript_lsp::source_index::Index &sourceIndex) {
+        const auto &tokens = sourceIndex.tokens;
+        const auto &functionNameTokens = sourceIndex.functionNameTokens;
+        const auto &source = sourceIndex.sourceText;
         const auto sourceEnd = source.size();
+        const auto scopeEndForBrace = [&](const std::size_t open) {
+            if (open < sourceIndex.matchingDelimiters.size()) {
+                const auto close = sourceIndex.matchingDelimiters[open];
+                if (close > open && close < tokens.size()) return tokens[close].end;
+            }
+            return sourceEnd;
+        };
         std::vector<std::size_t> stack;
         std::vector<ReceiverDeclaration> result;
         for (std::size_t index = 0; index < tokens.size(); ++index) {
             if (tokens[index].text == "return" || tokens[index].text == "throw") continue;
             if (tokens[index].text == "{") stack.push_back(index);
             else if (tokens[index].text == "}" && !stack.empty()) stack.pop_back();
-            if (index && tokens[index - 1].text != ";" && tokens[index - 1].text != "{" &&
-                tokens[index - 1].text != "}" && tokens[index - 1].text != "(" &&
-                tokens[index - 1].text != ",")
-                continue;
-            const auto nameIndex = EndOfType(tokens, index);
-            if (nameIndex <= index || nameIndex + 1 >= tokens.size() || !IsIdentifier(tokens[nameIndex])) continue;
+            const auto nameIndex = DeclarationPrefixNameIndex(tokens, index);
+            if (nameIndex == tokens.size()) continue;
             const auto &following = tokens[nameIndex + 1].text;
             if (following != "=" && following != ";" && following != "," && following != ")") continue;
-            auto scopeEnd = stack.empty() ? sourceEnd : braceEndOffsets[stack.back()];
+            auto scopeEnd = stack.empty() ? sourceEnd : scopeEndForBrace(stack.back());
             int functionRow = 0;
             std::string functionName;
             for (auto scope = stack.rbegin(); scope != stack.rend(); ++scope) {
                 const auto name = functionNameTokens[*scope];
                 if (name == tokens.size()) continue;
-                functionRow = static_cast<int>(PositionAt(source, tokens[name].start).line + 1);
+                functionRow = static_cast<int>(angelscript_lsp::source_index::PositionAt(
+                    sourceIndex, tokens[name].start).line + 1);
                 functionName = tokens[name].text;
                 break;
             }
@@ -445,8 +303,9 @@ namespace {
                 }
                 if (close < tokens.size() && tokens[close].text == "const") ++close;
                 if (!depth && close < tokens.size() && tokens[close].text == "{") {
-                    scopeEnd = braceEndOffsets[close];
-                    functionRow = static_cast<int>(PositionAt(source, tokens[open - 2].start).line + 1);
+                    scopeEnd = scopeEndForBrace(close);
+                    functionRow = static_cast<int>(angelscript_lsp::source_index::PositionAt(
+                        sourceIndex, tokens[open - 2].start).line + 1);
                     functionName = tokens[open - 2].text;
                 }
                 break;
@@ -461,10 +320,6 @@ namespace {
         }
         return result;
     }
-
-    struct DocumentSourceIndex : angelscript_lsp::source_index::Index {
-        std::vector<ReceiverDeclaration> declarations;
-    };
 
     std::size_t MatchingOpenDelimiter(const std::vector<Token>& tokens, const std::size_t closingIndex,
                                       const std::string& opening, const std::string& closing,
@@ -485,57 +340,39 @@ namespace {
         return tokens.size();
     }
 
-    std::size_t MatchingCloseDelimiter(const std::vector<Token>& tokens, const std::size_t openingIndex,
-                                       const std::string& opening, const std::string& closing,
-                                       const std::vector<std::size_t>& matchingDelimiters) {
-        if (openingIndex >= tokens.size()) return tokens.size();
-        if (matchingDelimiters.size() == tokens.size()) {
-            const auto matching = matchingDelimiters[openingIndex];
-            if (matching > openingIndex && matching < tokens.size() &&
-                tokens[openingIndex].text == opening && tokens[matching].text == closing)
-                return matching;
-        }
-        std::size_t depth = 1;
-        for (auto index = openingIndex + 1; index < tokens.size(); ++index) {
-            if (tokens[index].text == opening) ++depth;
-            else if (tokens[index].text == closing && --depth == 0) return index;
-        }
-        return tokens.size();
-    }
-
-    std::size_t ClosingDelimiterEnd(const std::string& code, const std::vector<Token>& tokens,
-                                   const std::size_t openingIndex, const std::string& opening,
-                                   const std::string& closing,
-                                   const std::vector<std::size_t>& matchingDelimiters) {
-        if (openingIndex >= tokens.size()) return code.size();
-        const auto matching = MatchingCloseDelimiter(tokens, openingIndex, opening, closing, matchingDelimiters);
-        return matching < tokens.size() ? tokens[matching].end : ClosingBrace(code, tokens[openingIndex].start);
-    }
-
-    DocumentSourceIndex BuildDocumentSourceIndex(const asIScriptEngine &engine, const std::string &source) {
+    DocumentSourceIndex BuildDocumentSourceIndex(const asIScriptEngine &engine, const std::string &source,
+                                                  const bool utf8Positions) {
         DocumentSourceIndex index;
         static_cast<angelscript_lsp::source_index::Index&>(index) = angelscript_lsp::source_index::Build(
             engine, source, {.sectionName = "<lsp-document>",
-                             .parserMode = angelscript_lsp::source_index::ParserMode::EnginePreferred});
-        index.declarations = ReceiverDeclarations(index.tokens, index.functionNameTokens,
-                                                  index.braceEndOffsets, source);
+                             .parserMode = angelscript_lsp::source_index::ParserMode::EnginePreferred,
+                             .utf8Positions = utf8Positions});
+        index.declarations = ReceiverDeclarations(index);
+        std::unordered_map<std::size_t, std::size_t> declarationsByStart;
+        declarationsByStart.reserve(index.declarations.size());
+        for (std::size_t declarationIndex = 0; declarationIndex < index.declarations.size(); ++declarationIndex)
+            declarationsByStart.emplace(index.declarations[declarationIndex].start, declarationIndex);
         for (const auto* local : angelscript_lsp::source_structure::LocalDeclarations(index.structure)) {
             if (!local->hasScopeRange || local->name.empty() || local->type.empty()) continue;
-            const auto existing = std::find_if(index.declarations.begin(), index.declarations.end(), [&](const auto& item) {
-                return item.start == local->nameStart;
-            });
-            const auto functionRow = existing != index.declarations.end() ? existing->functionRow :
+            const auto existing = declarationsByStart.find(local->nameStart);
+            const auto functionRow = existing != declarationsByStart.end()
+                                         ? index.declarations[existing->second].functionRow :
                 (local->ownerFunction.empty() ? 0 :
-                    static_cast<int>(PositionAt(source, local->ownerFunctionStart).line + 1));
+                    static_cast<int>(angelscript_lsp::source_index::PositionAt(
+                        index, local->ownerFunctionStart).line + 1));
+            const auto typeTokens = Tokenize(engine, local->type);
             ReceiverDeclaration declaration{
-                local->name, TypeNameOf(engine, local->type), TypeNameOf(engine, local->type, true),
+                local->name, DeclaredType(typeTokens, 0, typeTokens.size(), false),
+                DeclaredType(typeTokens, 0, typeTokens.size(), true),
                 local->type, local->nameStart,
                 local->scopeRange.end, functionRow,
                 local->ownerFunction
             };
             if (declaration.type.empty()) continue;
-            if (existing == index.declarations.end()) index.declarations.push_back(std::move(declaration));
-            else *existing = std::move(declaration);
+            if (existing == declarationsByStart.end()) {
+                declarationsByStart.emplace(local->nameStart, index.declarations.size());
+                index.declarations.push_back(std::move(declaration));
+            } else index.declarations[existing->second] = std::move(declaration);
         }
         std::ranges::sort(index.declarations, [](const auto& left, const auto& right) {
             return left.start < right.start;
@@ -585,10 +422,7 @@ namespace {
     std::string DeclarationStatementText(const std::vector<Token> &tokens, const std::string &source,
                                          const ReceiverDeclaration &declaration) {
         if (declaration.functionName.empty()) return {};
-        const auto name = std::lower_bound(tokens.begin(), tokens.end(), declaration.start,
-                                           [](const Token &token, const std::size_t offset) {
-                                               return token.start < offset;
-                                           });
+        const auto name = script_tokenizer::LowerBoundByStart(tokens, declaration.start);
         if (name == tokens.end() || name->start != declaration.start || name->text != declaration.name) return {};
         auto begin = static_cast<std::size_t>(name - tokens.begin());
         while (begin && tokens[begin - 1].text != ";" && tokens[begin - 1].text != "{" &&
@@ -601,476 +435,17 @@ namespace {
         return source.substr(tokens[begin].start, tokens[end].end - tokens[begin].start);
     }
 
-    void AddLexicalSymbols(const Document &document, const DocumentSourceIndex &sourceIndex,
-                           std::vector<Symbol> &symbols) {
-        const auto &code = sourceIndex.maskedCode;
-        const auto &tokens = sourceIndex.tokens;
-        struct Region {
-            std::string name;
-            std::size_t start;
-            std::size_t end;
-        };
-        std::vector<Region> classes;
-        auto add = [&](const std::string &name, const std::string &kind, const std::string &detail,
-                       const std::string &owner, const std::string &type, const std::string &returnType,
-                       const std::size_t offset, const bool accessorProperty = false,
-                       const bool objectMember = false) {
-            if (accessorProperty && std::ranges::any_of(symbols, [&](const Symbol &symbol) {
-                return symbol.accessorProperty && symbol.name == name && symbol.owner == owner &&
-                       Lower(symbol.path) == Lower(document.path);
-            }))
-                return;
-            const auto position = PositionAt(sourceIndex, offset);
-            const auto column = offset - sourceIndex.lineStarts[position.line];
-            if (std::ranges::any_of(symbols, [&](const Symbol &symbol) {
-                return symbol.name == name && symbol.kind == kind && symbol.owner == owner &&
-                       symbol.path == document.path && symbol.row == static_cast<int>(position.line + 1) &&
-                       symbol.column == static_cast<int>(column + 1);
-            }))
-                return;
-            symbols.emplace_back(AnalysisSymbol{
-                name, kind, detail, owner, type, returnType, document.path,
-                static_cast<int>(position.line + 1), static_cast<int>(column + 1), false, {}, {},
-                accessorProperty, false, objectMember, {}
-            }, true);
-        };
-        auto isFunctionParameter = [&](std::size_t declarationStart, const std::size_t nameIndex) {
-            for (std::size_t open = nameIndex; open > 0; --open) {
-                if (tokens[open - 1].text != "(") continue;
-                open -= 1;
-                if (open == 0 || !IsIdentifier(tokens[open - 1])) continue;
-                std::size_t close = open + 1;
-                int parentheses = 1;
-                while (close < tokens.size() && parentheses) {
-                    if (tokens[close].text == "(") ++parentheses;
-                    else if (tokens[close].text == ")" && --parentheses == 0) break;
-                    ++close;
-                }
-                auto after = close + 1;
-                while (after < tokens.size() && (tokens[after].text == "const" || tokens[after].text == "override" ||
-                                                 tokens[after].text == "final" || tokens[after].text == "property"))
-                    ++after;
-                if (!parentheses && after < tokens.size() &&
-                    (tokens[after].text == "{" || tokens[after].text == ";") &&
-                    tokens[open - 1].start < tokens[nameIndex].start &&
-                    tokens[nameIndex].start < tokens[close].start)
-                    return true;
-            }
-            return false;
-        };
-        for (const auto& scope : sourceIndex.typeScopes) {
-            const auto keyword = scope.keywordToken;
-            const auto open = scope.openToken;
-            const auto& name = tokens[scope.nameToken];
-            classes.push_back({scope.name, scope.bodyStart, scope.bodyEnd});
-            std::string baseType;
-            if (keyword + 2 < open && tokens[keyword + 2].text == ":") {
-                auto baseEnd = keyword + 3;
-                while (baseEnd < open && tokens[baseEnd].text != ",") ++baseEnd;
-                baseType = DeclaredType(tokens, keyword + 3, baseEnd, false);
-            }
-            add(name.text, tokens[keyword].text, tokens[keyword].text + " " + name.text, {}, name.text, {}, name.start);
-            symbols.back().baseType = std::move(baseType);
-        }
-        std::map<std::size_t, const angelscript_lsp::source_structure::Node *> parsedVariables;
-        for (const auto *variable: angelscript_lsp::source_structure::VariableDeclarations(sourceIndex.structure)) {
-            if (!variable || variable->type.empty()) continue;
-            const auto name = std::lower_bound(tokens.begin(), tokens.end(), variable->nameStart,
-                                               [](const Token &token, const std::size_t offset) {
-                                                   return token.start < offset;
-                                               });
-            if (name == tokens.end() || name->start != variable->nameStart ||
-                (name != tokens.begin() && ((name - 1)->text == "." || (name - 1)->text == "::")))
-                continue;
-            parsedVariables.emplace(variable->nameStart, variable);
-            std::string owner;
-            for (const auto &region: classes)
-                if (region.start <= variable->nameStart && variable->nameStart < region.end) owner = region.name;
-            const auto kind = owner.empty() ? "global" : "property";
-            add(variable->name, kind, variable->type + " " + variable->name, owner, variable->type, {},
-                variable->nameStart, false, !owner.empty());
-        }
-        for (const auto *local: angelscript_lsp::source_structure::LocalDeclarations(sourceIndex.structure)) {
-            if (!local || local->type.empty() || local->type.find('=') != std::string::npos) continue;
-            const auto *function = angelscript_lsp::source_structure::FindFunction(
-                sourceIndex.structure, local->ownerFunctionStart, local->ownerFunction);
-            const bool parameter = function && function->hasBodyRange && local->nameStart < function->bodyRange.start;
-            const auto kind = parameter ? "parameter" : "global";
-            add(local->name, kind, local->type + " " + local->name, {}, local->type, {}, local->nameStart);
-        }
-        for (std::size_t i = 0; i < tokens.size(); ++i) {
-            if (angelscript_lsp::source_structure::FunctionAt(sourceIndex.structure, tokens[i].start)) continue;
-            if (tokens[i].text == "return" || tokens[i].text == "throw") continue;
-            if (i && tokens[i - 1].text != ";" && tokens[i - 1].text != "{" && tokens[i - 1].text != "}" &&
-                tokens[i - 1].text != "(" && tokens[i - 1].text != ",")
-                continue;
-            const auto nameIndex = EndOfType(tokens, i);
-            if (nameIndex <= i || nameIndex + 1 >= tokens.size() || !IsIdentifier(tokens[nameIndex])) continue;
-            if (tokens[nameIndex - 1].text == "." || tokens[nameIndex - 1].text == "::") continue;
-            const auto &name = tokens[nameIndex];
-            if (parsedVariables.contains(name.start)) continue;
-            const auto &following = tokens[nameIndex + 1].text;
-            if (following != "(" && following != ";" && following != "=" && following != "," && following != ")" &&
-                following != "{")
-                continue;
-            if (following == "(" &&
-                (name.text == "if" || name.text == "else" || name.text == "for" || name.text == "while" ||
-                 name.text == "switch" || name.text == "catch" || name.text == "with"))
-                continue;
-            const auto type = code.substr(tokens[i].start, tokens[nameIndex - 1].end - tokens[i].start);
-            std::string owner;
-            for (const auto &region: classes)
-                if (region.start <= name.start && name.start < region.end) owner = region.name;
-            if (following == "(") {
-                std::size_t end = nameIndex + 2;
-                int depth = 1;
-                while (end < tokens.size() && depth) {
-                    if (tokens[end].text == "(") ++depth;
-                    else if (tokens[end].text == ")") --depth;
-                    else if (tokens[end].text == "{" || tokens[end].text == "}") break;
-                    ++end;
-                }
-                if (depth || end >= tokens.size()) continue;
-                auto after = end;
-                bool propertyAccessor = false;
-                while (after < tokens.size() && (tokens[after].text == "const" || tokens[after].text == "override" ||
-                                                 tokens[after].text == "final" || tokens[after].text == "property")) {
-                    propertyAccessor = propertyAccessor || tokens[after].text == "property";
-                    ++after;
-                }
-                if (after >= tokens.size() || (tokens[after].text != ";" && tokens[after].text != "{")) continue;
-                if (propertyAccessor && (name.text.compare(0, 4, "get_") == 0 || name.text.compare(0, 4, "set_") == 0)
-                    &&
-                    name.text.size() > 4) {
-                    auto propertyType = type;
-                    if (name.text.compare(0, 4, "set_") == 0 && type == "void") {
-                        std::size_t parameterStart = nameIndex + 2;
-                        int nested = 0;
-                        for (std::size_t parameter = parameterStart; parameter + 1 < end; ++parameter) {
-                            if (tokens[parameter].text == "<" || tokens[parameter].text == "(" || tokens[parameter].text
-                                == "[") ++nested;
-                            else if (tokens[parameter].text == ">" || tokens[parameter].text == ")" || tokens[parameter]
-                                     .text == "]") --nested;
-                            else if (tokens[parameter].text == "," && nested == 0) parameterStart = parameter + 1;
-                        }
-                        const auto valueName = EndOfType(tokens, parameterStart);
-                        if (valueName > parameterStart && valueName < tokens.size())
-                            propertyType = code.substr(tokens[parameterStart].start,
-                                                       tokens[valueName - 1].end - tokens[parameterStart].start);
-                    }
-                    const auto propertyName = name.text.substr(4);
-                    const auto detail = (propertyType.empty() ? std::string{} : propertyType + " ") +
-                                        (owner.empty() ? propertyName : owner + "::" + propertyName);
-                    add(propertyName, "property", detail, owner, propertyType, propertyType, name.start + 4,
-                        true, !owner.empty());
-                } else
-                    add(name.text, owner.empty() ? "function" : "method",
-                        code.substr(tokens[i].start, tokens[end - 1].end - tokens[i].start), owner, type, type,
-                        name.start);
-            } else if (following == "{") {
-                const auto open = nameIndex + 1;
-                if (open + 1 >= tokens.size() || (tokens[open + 1].text != "get" && tokens[open + 1].text != "set"))
-                    continue;
-                add(name.text, "property", type + " " + name.text, owner, type, {}, name.start,
-                    true, !owner.empty());
-            } else {
-                const auto kind = isFunctionParameter(i, nameIndex)
-                                      ? "parameter"
-                                      : (owner.empty() ? "global" : "property");
-                add(name.text, kind, type + " " + name.text, owner, type, {}, name.start,
-                    false, kind == "property");
-            }
-        }
-    }
-
     std::string SymbolKey(const Symbol &symbol) {
-        return symbol.name + '\n' + symbol.kind + '\n' + symbol.path + '\n' +
+        return symbol.name + '\n' + symbol.kind + '\n' + symbol.pathKey + '\n' +
                std::to_string(symbol.row) + '\n' + std::to_string(symbol.column);
     }
 
-    int LspSymbolKind(const std::string &kind);
-
-    struct OutlineNode {
-        std::string name;
-        std::string kind;
-        std::string detail;
-        std::size_t start = 0;
-        std::size_t end = 0;
-        std::size_t selectionStart = 0;
-        std::size_t selectionEnd = 0;
-        std::size_t bodyStart = 0;
-        std::size_t bodyEnd = 0;
-        bool scope = false;
-        std::vector<OutlineNode> children;
-    };
-
-    std::size_t OffsetForSymbol(const Document &document, const Symbol &symbol) {
-        if (symbol.row <= 0) return document.text.size();
+    std::size_t OffsetForSymbol(const DocumentSourceIndex &sourceIndex, const Symbol &symbol) {
+        if (symbol.row <= 0) return sourceIndex.sourceText.size();
         const auto line = static_cast<std::size_t>(symbol.row - 1);
-        const auto lineStart = LineStart(document.text, line);
-        const auto lineEnd = LineEnd(document.text, lineStart);
+        const auto lineStart = angelscript_lsp::source_index::LineStart(sourceIndex, line);
+        const auto lineEnd = angelscript_lsp::source_index::LineEnd(sourceIndex, lineStart);
         return std::min(lineStart + static_cast<std::size_t>(std::max(0, symbol.column - 1)), lineEnd);
-    }
-
-    std::size_t FindNameToken(const std::vector<Token> &tokens, const Symbol &symbol, const std::size_t offset) {
-        for (std::size_t index = 0; index < tokens.size(); ++index) {
-            const auto &token = tokens[index];
-            if (token.start == offset && token.text == symbol.name)
-                return index;
-            if (symbol.accessorProperty && token.start + 4 == offset && token.text.size() > 4 &&
-                (token.text.compare(0, 4, "get_") == 0 || token.text.compare(0, 4, "set_") == 0) &&
-                token.text.substr(4) == symbol.name)
-                return index;
-        }
-        return tokens.size();
-    }
-
-    std::size_t DeclarationStart(const std::vector<Token> &tokens, const std::size_t nameIndex) {
-        std::size_t start = nameIndex;
-        while (start > 0 && tokens[start - 1].text != ";" && tokens[start - 1].text != "{" &&
-               tokens[start - 1].text != "}")
-            --start;
-        return tokens[start].start;
-    }
-
-    bool FindTypeScope(const std::string &code, const std::vector<Token> &tokens,
-                       const std::vector<std::size_t> &matchingDelimiters, const std::size_t nameIndex,
-                       OutlineNode &node) {
-        if (nameIndex >= tokens.size()) return false;
-        std::size_t keyword = nameIndex;
-        while (keyword > 0) {
-            const auto &text = tokens[keyword - 1].text;
-            if (text == "class" || text == "interface" || text == "struct" || text == "enum") {
-                --keyword;
-                break;
-            }
-            if (text == ";" || text == "{" || text == "}") return false;
-            --keyword;
-        }
-        if (keyword == nameIndex) return false;
-        auto open = nameIndex + 1;
-        while (open < tokens.size() && tokens[open].text != "{" && tokens[open].text != ";" && tokens[open].text != "}")
-            ++open;
-        node.start = tokens[keyword].start;
-        node.end = open < tokens.size() && tokens[open].text == "{"
-                       ? ClosingDelimiterEnd(code, tokens, open, "{", "}", matchingDelimiters)
-                       : tokens[nameIndex].end;
-        node.bodyStart = open < tokens.size() && tokens[open].text == "{" ? tokens[open].end : node.end;
-        node.bodyEnd = node.end;
-        node.selectionStart = tokens[nameIndex].start;
-        node.selectionEnd = tokens[nameIndex].end;
-        node.scope = true;
-        return true;
-    }
-
-    bool FindPropertyRange(const std::string &code, const std::vector<Token> &tokens,
-                           const std::vector<std::size_t> &matchingDelimiters, const std::size_t nameIndex,
-                           OutlineNode &node) {
-        if (nameIndex + 2 < tokens.size() && tokens[nameIndex + 1].text == "{" &&
-            (tokens[nameIndex + 2].text == "get" || tokens[nameIndex + 2].text == "set")) {
-            node.start = DeclarationStart(tokens, nameIndex);
-            node.end = ClosingDelimiterEnd(code, tokens, nameIndex + 1, "{", "}", matchingDelimiters);
-            return true;
-        }
-        if (nameIndex + 1 >= tokens.size() || tokens[nameIndex + 1].text != "(") return false;
-        const auto close = MatchingCloseDelimiter(tokens, nameIndex + 1, "(", ")", matchingDelimiters);
-        if (close == tokens.size()) return false;
-        auto after = close + 1;
-        while (after < tokens.size() && (tokens[after].text == "const" || tokens[after].text == "override" ||
-                                         tokens[after].text == "final" || tokens[after].text == "property"))
-            ++after;
-        if (after >= tokens.size() || (tokens[after].text != "{" && tokens[after].text != ";")) return false;
-        node.start = DeclarationStart(tokens, nameIndex);
-        node.end = tokens[after].text == "{"
-                       ? ClosingDelimiterEnd(code, tokens, after, "{", "}", matchingDelimiters)
-                       : tokens[after].end;
-        return true;
-    }
-
-    const angelscript_lsp::source_structure::Node *FindStructureScope(
-        const angelscript_lsp::source_structure::Document &structure,
-        const angelscript_lsp::source_structure::NodeKind kind, const std::size_t nameStart) {
-        for (const auto *scope : angelscript_lsp::source_structure::NodesOfKind(structure, kind))
-            if (scope->hasName && scope->nameStart == nameStart && scope->hasRange) return scope;
-        return nullptr;
-    }
-
-    void AddNamespaceScopes(const angelscript_lsp::source_structure::Document &structure,
-                            std::vector<OutlineNode> &nodes) {
-        for (const auto *scope : angelscript_lsp::source_structure::NodesOfKind(
-                 structure, angelscript_lsp::source_structure::NodeKind::Namespace)) {
-            if (!scope->hasName || !scope->hasRange) continue;
-            OutlineNode node;
-            node.name = scope->name;
-            node.kind = "namespace";
-            node.start = scope->range.start;
-            node.end = scope->range.end;
-            node.selectionStart = scope->nameStart;
-            node.selectionEnd = scope->nameStart + scope->name.size();
-            node.bodyStart = scope->hasBodyRange ? scope->bodyRange.start : scope->range.end;
-            node.bodyEnd = scope->hasBodyRange ? scope->bodyRange.end : scope->range.end;
-            node.scope = true;
-            nodes.push_back(std::move(node));
-        }
-    }
-
-    std::vector<OutlineNode> BuildDocumentOutline(const Document &document, const DocumentSourceIndex &sourceIndex,
-                                                  const std::vector<Symbol> &symbols) {
-        const auto &code = sourceIndex.maskedCode;
-        const auto &tokens = sourceIndex.tokens;
-        const auto &matchingDelimiters = sourceIndex.matchingDelimiters;
-        std::vector<OutlineNode> items;
-        AddNamespaceScopes(sourceIndex.structure, items);
-        std::map<std::size_t, const angelscript_lsp::source_structure::Node *> variables;
-        for (const auto *variable: angelscript_lsp::source_structure::VariableDeclarations(sourceIndex.structure))
-            if (variable->hasDeclarationRange) variables.emplace(variable->nameStart, variable);
-        const auto normalizedPath = Lower(fs::path(document.path).lexically_normal().string());
-        std::set<std::string> seen;
-        for (const auto &symbol: symbols) {
-            if (symbol.path.empty() || Lower(fs::path(symbol.path).lexically_normal().string()) != normalizedPath ||
-                symbol.kind == "parameter" || symbol.row <= 0)
-                continue;
-            const auto offset = OffsetForSymbol(document, symbol);
-            const auto nameIndex = FindNameToken(tokens, symbol, offset);
-            if (nameIndex == tokens.size()) continue;
-            OutlineNode node;
-            node.name = symbol.name;
-            node.kind = symbol.kind == "property" && !symbol.accessorProperty ? "variable" : symbol.kind;
-            node.detail = symbol.detail;
-            node.start = offset;
-            node.end = offset + symbol.name.size();
-            node.selectionStart = offset;
-            node.selectionEnd = node.end;
-            if (symbol.kind == "class" || symbol.kind == "interface" || symbol.kind == "struct" || symbol.kind ==
-                "enum") {
-                auto scopeKind = angelscript_lsp::source_structure::NodeKind::Class;
-                if (symbol.kind == "interface") scopeKind = angelscript_lsp::source_structure::NodeKind::Interface;
-                else if (symbol.kind == "enum") scopeKind = angelscript_lsp::source_structure::NodeKind::Enum;
-                if (const auto *scope = FindStructureScope(sourceIndex.structure, scopeKind, tokens[nameIndex].start)) {
-                    node.start = scope->range.start;
-                    node.end = scope->range.end;
-                    if (scope->hasBodyRange) {
-                        node.bodyStart = scope->bodyRange.start;
-                        node.bodyEnd = scope->bodyRange.end;
-                        node.scope = true;
-                    }
-                } else FindTypeScope(code, tokens, matchingDelimiters, nameIndex, node);
-            }
-            else if (symbol.accessorProperty)
-                FindPropertyRange(code, tokens, matchingDelimiters, nameIndex, node);
-            else if ((symbol.kind == "global" || symbol.kind == "property") && variables.contains(offset)) {
-                node.start = variables.at(offset)->declarationRange.start;
-                node.end = variables.at(offset)->declarationRange.end;
-            }
-            else if (symbol.kind == "function" || symbol.kind == "method") {
-                const auto* function = angelscript_lsp::source_structure::FindFunction(
-                    sourceIndex.structure, tokens[nameIndex].start, symbol.name);
-                if (function && function->hasRange) {
-                    node.start = function->range.start;
-                    node.end = function->range.end;
-                    if (function->hasBodyRange) {
-                        node.bodyStart = function->bodyRange.start;
-                        node.bodyEnd = function->bodyRange.end;
-                        node.scope = true;
-                    }
-                }
-            }
-            const auto key = node.kind + '\n' + node.name + '\n' + std::to_string(node.selectionStart);
-            if (seen.insert(key).second) items.push_back(std::move(node));
-        }
-
-        const auto rootIndex = items.size();
-        std::vector<std::size_t> parents(items.size(), rootIndex);
-        for (std::size_t index = 0; index < items.size(); ++index) {
-            std::size_t smallestScope = document.text.size() + 1;
-            for (std::size_t candidate = 0; candidate < items.size(); ++candidate) {
-                if (candidate == index || !items[candidate].scope ||
-                    items[candidate].bodyStart > items[index].selectionStart ||
-                    items[index].selectionStart >= items[candidate].bodyEnd)
-                    continue;
-                const auto span = items[candidate].bodyEnd - items[candidate].bodyStart;
-                if (span < smallestScope) {
-                    smallestScope = span;
-                    parents[index] = candidate;
-                }
-            }
-        }
-        for (std::size_t index = 0; index < items.size(); ++index) {
-            auto parent = parents[index];
-            while (parent != rootIndex) {
-                if (items[parent].kind == "function" || items[parent].kind == "method") {
-                    if (items[index].kind == "global" || items[index].kind == "property")
-                        items[index].kind = "variable";
-                    break;
-                }
-                parent = parents[parent];
-            }
-        }
-
-        std::vector<std::vector<std::size_t> > children(items.size() + 1);
-        for (std::size_t index = 0; index < items.size(); ++index)
-            children[parents[index]].push_back(index);
-        for (auto &siblings: children)
-            std::ranges::sort(siblings, [&](const std::size_t left, const std::size_t right) {
-                if (items[left].start != items[right].start) return items[left].start < items[right].start;
-                return items[left].selectionStart < items[right].selectionStart;
-            });
-        std::function < OutlineNode(std::size_t) > makeTree = [&](const std::size_t index) {
-            auto node = items[index];
-            node.children.clear();
-            for (const auto child: children[index]) node.children.push_back(makeTree(child));
-            return node;
-        };
-        std::vector<OutlineNode> roots;
-        for (const auto index: children[rootIndex]) roots.push_back(makeTree(index));
-        return roots;
-    }
-
-    std::string JsonPositionRange(const DocumentSourceIndex &sourceIndex, const std::size_t start,
-                                  const std::size_t end) {
-        const auto first = PositionAt(sourceIndex, start);
-        const auto last = PositionAt(sourceIndex, end);
-        return "{\"start\":{\"line\":" + std::to_string(first.line) + ",\"character\":" +
-               std::to_string(first.character) + "},\"end\":{\"line\":" + std::to_string(last.line) +
-               ",\"character\":" + std::to_string(last.character) + "}}";
-    }
-
-    std::string DocumentSymbolJson(const OutlineNode &node, const DocumentSourceIndex &sourceIndex) {
-        std::string result = "{\"name\":" + JsonQuote(node.name) + ",\"kind\":" +
-                             std::to_string(LspSymbolKind(node.kind)) + ",\"detail\":" + JsonQuote(node.detail) +
-                             ",\"range\":" + JsonPositionRange(sourceIndex, node.start, node.end) +
-                             ",\"selectionRange\":" + JsonPositionRange(sourceIndex, node.selectionStart,
-                                                                              node.selectionEnd);
-        if (!node.children.empty()) {
-            result += ",\"children\":[";
-            for (std::size_t index = 0; index < node.children.size(); ++index) {
-                if (index) result += ',';
-                result += DocumentSymbolJson(node.children[index], sourceIndex);
-            }
-            result += ']';
-        }
-        return result + '}';
-    }
-
-    std::string FlatSymbolJson(const OutlineNode &node, const DocumentSourceIndex &sourceIndex, const std::string &uri,
-                               const std::string &containerName) {
-        std::string result = "{\"name\":" + JsonQuote(node.name) + ",\"kind\":" +
-                             std::to_string(LspSymbolKind(node.kind)) + ",\"containerName\":" + JsonQuote(containerName)
-                             +
-                             ",\"location\":{\"uri\":" + JsonQuote(uri) + ",\"range\":" +
-                             JsonPositionRange(sourceIndex, node.start, node.end) + "}}";
-        return result;
-    }
-
-    void AppendFlatSymbols(const std::vector<OutlineNode> &nodes, const DocumentSourceIndex &sourceIndex,
-                           const std::string &uri,
-                           const std::string &containerName, std::string &output, bool &first) {
-        for (const auto &node: nodes) {
-            if (!first) output += ',';
-            first = false;
-            output += FlatSymbolJson(node, sourceIndex, uri, containerName);
-            AppendFlatSymbols(node.children, sourceIndex, uri, node.name, output, first);
-        }
     }
 
     std::string EnclosingClassAt(const DocumentSourceIndex &sourceIndex, const std::size_t offset) {
@@ -1095,10 +470,6 @@ namespace {
                 normalizedOwner.compare(normalizedOwner.size() - normalizedClass.size(), normalizedClass.size(),
                                         normalizedClass) == 0 &&
                 normalizedOwner.compare(normalizedOwner.size() - normalizedClass.size() - 2, 2, "::") == 0);
-    }
-
-    std::string KindName(const jsonxx::Object &object) {
-        return StringField(object, "kind");
     }
 
     int LspSymbolKind(const std::string &kind) {
@@ -1132,12 +503,6 @@ namespace {
         return analysis_json::ReadStringArray(object, key);
     }
 
-    std::string ReadFile(const std::string &path) {
-        std::ifstream input(path, std::ios::binary);
-        if (!input) return {};
-        return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-    }
-
     class CoutToStderr {
     public:
         CoutToStderr() : old_(std::cout.rdbuf(std::cerr.rdbuf())) {
@@ -1151,52 +516,123 @@ namespace {
 
     class LspServer {
     public:
-        LspServer(std::istream &input, std::ostream &output) : input_(input), output_(output),
+        LspServer(std::istream &input, std::ostream &output) : input_(input), output_(output.rdbuf()),
                                                                root_(fs::current_path().string()) {
         }
 
         int Run() {
+            CoutToStderr redirect;
             Trace("stdio server started");
+            readerThread_ = std::thread([this] { ReadMessages(); });
+            analysisThread_ = std::thread([this] { RunAnalysisWorker(); });
             while (running_) {
-                std::string payload;
-                if (!ReadMessage(payload)) {
-                    Trace("input stream closed or framing read failed");
-                    break;
+                ProcessAnalysisCompletions();
+                StartDueDebouncedAnalysis();
+                IncomingMessage incoming;
+                if (!WaitForMessage(incoming)) {
+                    if (InputFinished()) break;
+                    continue;
                 }
-                jsonxx::Object message;
-                if (!message.parse(payload)) {
+                if (!incoming.parsed) {
                     SendError("null", -32700, "Invalid JSON-RPC message.");
                     continue;
                 }
-                HandleMessage(message);
+                const auto &message = incoming.message;
+                if (incoming.hasId && RequiresCurrentAnalysis(incoming.method) &&
+                    initialized_ && !WaitForCurrentAnalysis(incoming.requestId))
+                    continue;
+                HandleMessage(message, incoming.method, incoming.requestId, incoming.hasId);
             }
+            StopBackgroundThreads();
+            ProcessAnalysisCompletions();
+            Trace("input stream closed or server exited");
             return shutdownRequested_ && exitNotificationReceived_ ? 0 : 1;
         }
 
     private:
+        struct AnalysisJob {
+            AnalysisRequest request;
+            std::uint64_t revision = 0;
+            std::shared_ptr<std::atomic_bool> cancelled;
+        };
+
+        struct AnalysisCompletion {
+            AnalysisResult result;
+            std::uint64_t revision = 0;
+        };
+
+        struct IncomingMessage {
+            jsonxx::Object message;
+            std::string method;
+            std::string requestId = "null";
+            std::string cancellationId;
+            bool hasId = false;
+            bool parsed = false;
+        };
+
+        struct ReferenceIdentity {
+            bool local = false;
+            std::string pathKey;
+            int row = 0;
+            int column = 0;
+            std::size_t offset = 0;
+            std::string name;
+
+            bool empty() const { return pathKey.empty(); }
+            bool operator==(const ReferenceIdentity &) const = default;
+            bool operator<(const ReferenceIdentity &other) const {
+                return std::tie(local, pathKey, row, column, offset, name) <
+                       std::tie(other.local, other.pathKey, other.row, other.column, other.offset, other.name);
+            }
+        };
+
+        using CompilerTargetKey = std::tuple<std::string, std::string, std::string, std::string,
+                                             std::string, int, int>;
+
+        struct CachedCompilerTargetIdentity {
+            ReferenceIdentity identity;
+            std::string declarationPath;
+            std::size_t declarationStart = 0;
+        };
+
+        struct ClassResolutionFacts {
+            std::vector<const Symbol *> candidates;
+            std::unordered_map<const Symbol *, bool> classBodies;
+            bool ambiguous = false;
+        };
+
         std::istream &input_;
-        std::ostream &output_;
+        std::ostream output_;
         std::string root_;
         AnalysisEngine lexerEngine_;
         std::vector<std::string> apiDirectories_;
         std::vector<std::string> defaultApiDirectories_;
-        bool apiDirectoriesConfigured_ = false;
         std::vector<AnalysisModuleRequest> modules_;
         bool analyzeOnChange_ = true;
+        int analysisDebounceMs_ = 300;
         bool enableDiagnostics_ = true;
         int maxCompletionItems_ = 500;
         bool hierarchicalDocumentSymbols_ = false;
-        std::map<std::string, Document> documents_;
+        bool completionSnippetSupport_ = false;
+        bool completionMarkdownSupport_ = false;
+        bool hoverMarkdownSupport_ = false;
+        std::string positionEncoding_ = "utf-16";
+        angelscript_lsp::document_store::Store documents_;
         std::vector<Symbol> symbols_;
-        std::vector<ConversionHint> conversionHints_;
+        angelscript_lsp::symbol_index::Index symbolNameIndex_;
+        mutable std::map<std::pair<std::string, std::string>, std::vector<std::string>> classHierarchyCache_;
+        mutable std::map<std::string, ClassResolutionFacts> classResolutionCache_;
+        std::map<std::string, std::vector<ConversionHint>> conversionHintsByPath_;
+        std::map<std::string, std::vector<AnalysisStatementReferences>> compilerReferences_;
+        mutable std::map<CompilerTargetKey, CachedCompilerTargetIdentity> compilerTargetIdentityCache_;
+        mutable std::unordered_map<std::string, std::string> pathKeyCache_;
+        std::unordered_map<std::string, bool> documentAnalysisCurrent_;
+        std::set<std::string> symbolNamespaces_;
+        mutable angelscript_lsp::features::semantic_tokens::SnapshotStore semanticTokenStore_;
         std::vector<ReflectedFunctionSnapshot> reflectedFunctionSnapshots_;
-        struct CachedSourceIndex {
-            fs::file_time_type writeTime;
-            std::uintmax_t size;
-            std::shared_ptr<const DocumentSourceIndex> index;
-        };
-        mutable std::map<std::string, CachedSourceIndex> sourceIndexCache_;
+        mutable std::optional<std::vector<std::string>> nativeApiSourcePathsCache_;
         std::set<std::string> diagnosticUris_;
+        std::map<std::string, std::string> analyzedSourcePaths_;
         bool initialized_ = false;
         bool shutdownRequested_ = false;
         bool exitNotificationReceived_ = false;
@@ -1204,12 +640,240 @@ namespace {
         std::string configurationError_;
         bool initialAnalysisReported_ = false;
         bool engineEnvironmentNotificationShown_ = false;
+        std::uint64_t documentRevision_ = 0;
+        std::uint64_t analysisRevision_ = 0;
+        bool hasAnalysis_ = false;
+        std::optional<std::chrono::steady_clock::time_point> analysisDebounceDeadline_;
+        std::mutex asyncMutex_;
+        std::condition_variable asyncCondition_;
+        std::deque<IncomingMessage> incomingMessages_;
+        std::unordered_set<std::string> pendingCancellationIds_;
+        std::deque<AnalysisCompletion> completedAnalyses_;
+        std::optional<AnalysisJob> pendingAnalysis_;
+        std::shared_ptr<std::atomic_bool> activeAnalysisCancellation_;
+        bool analysisBusy_ = false;
+        std::uint64_t activeAnalysisRevision_ = 0;
+        bool inputFinished_ = false;
+        bool stopAnalysis_ = false;
+        std::thread readerThread_;
+        std::thread analysisThread_;
+
+        void ReadMessages() {
+            std::string payload;
+            while (ReadMessage(payload)) {
+                IncomingMessage incoming;
+                incoming.parsed = incoming.message.parse(payload);
+                if (incoming.parsed) {
+                    incoming.method = StringField(incoming.message, "method");
+                    incoming.hasId = incoming.message.has<jsonxx::Value>("id");
+                    if (incoming.hasId)
+                        incoming.requestId = IdString(incoming.message.get<jsonxx::Value>("id"));
+                    if (incoming.method == "$/cancelRequest" &&
+                        incoming.message.has<jsonxx::Object>("params")) {
+                        const auto params = incoming.message.get<jsonxx::Object>("params");
+                        if (params.has<jsonxx::Value>("id"))
+                            incoming.cancellationId = IdString(params.get<jsonxx::Value>("id"));
+                    }
+                }
+                const bool exitReceived = incoming.method == "exit";
+                {
+                    std::lock_guard lock(asyncMutex_);
+                    if (!incoming.cancellationId.empty())
+                        pendingCancellationIds_.insert(incoming.cancellationId);
+                    incomingMessages_.push_back(std::move(incoming));
+                }
+                asyncCondition_.notify_all();
+                if (exitReceived) break;
+                payload.clear();
+            }
+            {
+                std::lock_guard lock(asyncMutex_);
+                inputFinished_ = true;
+            }
+            asyncCondition_.notify_all();
+        }
+
+        void RunAnalysisWorker() {
+            AnalysisEngine engine;
+            while (true) {
+                AnalysisJob job;
+                {
+                    std::unique_lock lock(asyncMutex_);
+                    asyncCondition_.wait(lock, [&] { return stopAnalysis_ || pendingAnalysis_.has_value(); });
+                    if (stopAnalysis_ && !pendingAnalysis_) break;
+                    job = std::move(*pendingAnalysis_);
+                    pendingAnalysis_.reset();
+                    activeAnalysisCancellation_ = job.cancelled;
+                    analysisBusy_ = true;
+                    activeAnalysisRevision_ = job.revision;
+                }
+                auto result = AnalyzeAngelScriptRequest(job.request, &engine);
+                {
+                    std::lock_guard lock(asyncMutex_);
+                    completedAnalyses_.push_back({std::move(result), job.revision});
+                    analysisBusy_ = false;
+                    if (activeAnalysisCancellation_ == job.cancelled)
+                        activeAnalysisCancellation_.reset();
+                }
+                asyncCondition_.notify_all();
+            }
+        }
+
+        bool WaitForMessage(IncomingMessage &incoming) {
+            std::unique_lock lock(asyncMutex_);
+            asyncCondition_.wait_until(lock,
+                                       analysisDebounceDeadline_.value_or(
+                                           std::chrono::steady_clock::time_point::max()),
+                                       [&] {
+                                           return !incomingMessages_.empty() || !completedAnalyses_.empty() ||
+                                                  inputFinished_;
+                                       });
+            if (incomingMessages_.empty()) return false;
+            incoming = std::move(incomingMessages_.front());
+            incomingMessages_.pop_front();
+            if (!incoming.cancellationId.empty())
+                pendingCancellationIds_.erase(incoming.cancellationId);
+            return true;
+        }
+
+        void StopBackgroundThreads() {
+            {
+                std::lock_guard lock(asyncMutex_);
+                stopAnalysis_ = true;
+            }
+            CancelOutstandingAnalysis();
+            asyncCondition_.notify_all();
+            if (readerThread_.joinable()) readerThread_.join();
+            if (analysisThread_.joinable()) analysisThread_.join();
+        }
+
+        bool InputFinished() {
+            std::lock_guard lock(asyncMutex_);
+            return inputFinished_ && incomingMessages_.empty();
+        }
+
+        static bool RequiresCurrentAnalysis(const std::string &method) {
+            static const std::unordered_set<std::string_view> methods = {
+                "textDocument/completion", "completionItem/resolve", "textDocument/hover",
+                "textDocument/definition", "textDocument/declaration", "textDocument/typeDefinition",
+                "textDocument/implementation", "textDocument/references", "textDocument/prepareRename",
+                "textDocument/rename", "textDocument/documentHighlight", "textDocument/signatureHelp",
+                "textDocument/inlayHint", "textDocument/semanticTokens/full", "textDocument/semanticTokens/range",
+                "textDocument/semanticTokens/full/delta", "textDocument/documentSymbol", "textDocument/codeAction",
+                "typeHierarchy/prepare", "typeHierarchy/supertypes", "typeHierarchy/subtypes",
+                "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls",
+                "workspace/symbol"
+            };
+            return methods.contains(method);
+        }
+
+        bool HasCancellationLocked(const std::string &requestId) const {
+            return pendingCancellationIds_.contains(requestId);
+        }
+
+        bool ConsumeCancellation(const std::string &requestId) {
+            std::lock_guard lock(asyncMutex_);
+            if (!pendingCancellationIds_.erase(requestId)) return false;
+            for (auto message = incomingMessages_.begin(); message != incomingMessages_.end(); ++message) {
+                if (message->method != "$/cancelRequest" || message->cancellationId != requestId) continue;
+                incomingMessages_.erase(message);
+                return true;
+            }
+            return false;
+        }
+
+        void CancelOutstandingAnalysis() {
+            std::lock_guard lock(asyncMutex_);
+            if (activeAnalysisCancellation_)
+                activeAnalysisCancellation_->store(true, std::memory_order_relaxed);
+            if (pendingAnalysis_) {
+                pendingAnalysis_->cancelled->store(true, std::memory_order_relaxed);
+                pendingAnalysis_.reset();
+            }
+        }
+
+        bool HasAnalysisForRevision(const std::uint64_t revision) {
+            std::lock_guard lock(asyncMutex_);
+            if ((analysisBusy_ && activeAnalysisRevision_ == revision) ||
+                (pendingAnalysis_ && pendingAnalysis_->revision == revision))
+                return true;
+            return std::ranges::any_of(completedAnalyses_, [&](const AnalysisCompletion &completion) {
+                return completion.revision == revision;
+            });
+        }
+
+        void DebounceAnalysis() {
+            CancelOutstandingAnalysis();
+            analysisDebounceDeadline_ = std::chrono::steady_clock::now() +
+                                        std::chrono::milliseconds(analysisDebounceMs_);
+        }
+
+        void ScheduleAnalysis() {
+            auto cancelled = std::make_shared<std::atomic_bool>(false);
+            auto request = BuildAnalysisRequest();
+            request.cancelled = [cancelled] { return cancelled->load(std::memory_order_relaxed); };
+            AnalysisJob job{std::move(request), documentRevision_, std::move(cancelled)};
+            CancelOutstandingAnalysis();
+            {
+                std::lock_guard lock(asyncMutex_);
+                pendingAnalysis_ = std::move(job);
+            }
+            asyncCondition_.notify_all();
+        }
+
+        void ProcessAnalysisCompletions() {
+            std::deque<AnalysisCompletion> completions;
+            {
+                std::lock_guard lock(asyncMutex_);
+                completions.swap(completedAnalyses_);
+            }
+            for (auto &completion : completions) {
+                if (completion.result.status == "cancelled" || completion.revision != documentRevision_)
+                    continue;
+                ApplyAnalysisResult(std::move(completion.result), completion.revision);
+            }
+        }
+
+        void StartDueDebouncedAnalysis() {
+            if (!analysisDebounceDeadline_ || std::chrono::steady_clock::now() < *analysisDebounceDeadline_)
+                return;
+            analysisDebounceDeadline_.reset();
+            ScheduleAnalysis();
+        }
+
+        bool WaitForCurrentAnalysis(const std::string &requestId) {
+            if (!analyzeOnChange_ && !analysisDebounceDeadline_ && hasAnalysis_ &&
+                !HasAnalysisForRevision(documentRevision_))
+                return true;
+            if (analysisDebounceDeadline_) {
+                analysisDebounceDeadline_.reset();
+                CancelOutstandingAnalysis();
+            }
+            while (true) {
+                ProcessAnalysisCompletions();
+                if (ConsumeCancellation(requestId)) {
+                    CancelOutstandingAnalysis();
+                    SendError(requestId, -32800, "Request cancelled.");
+                    return false;
+                }
+                if (hasAnalysis_ && analysisRevision_ == documentRevision_) return true;
+                if (!HasAnalysisForRevision(documentRevision_)) ScheduleAnalysis();
+                std::unique_lock lock(asyncMutex_);
+                asyncCondition_.wait(lock, [&] {
+                    return !completedAnalyses_.empty() || HasCancellationLocked(requestId);
+                });
+            }
+        }
+
+        angelscript_lsp::document_store::Store::IndexBuilder SourceIndexBuilder() const {
+            return [this](const std::string& source) {
+                return std::make_shared<DocumentSourceIndex>(
+                    BuildDocumentSourceIndex(*lexerEngine_.engine, source, positionEncoding_ == "utf-8"));
+            };
+        }
 
         std::shared_ptr<const DocumentSourceIndex> SharedSourceIndex(const Document &document) const {
-            if (!document.sourceIndex || document.sourceIndex->sourceText != document.text)
-                document.sourceIndex = std::make_shared<DocumentSourceIndex>(
-                    BuildDocumentSourceIndex(*lexerEngine_.engine, document.text));
-            return document.sourceIndex;
+            return documents_.SharedSourceIndex(document, SourceIndexBuilder());
         }
 
         const DocumentSourceIndex &SourceIndex(const Document &document) const {
@@ -1217,44 +881,98 @@ namespace {
         }
 
         std::shared_ptr<const DocumentSourceIndex> SourceIndexForPath(const std::string &path) const {
-            const auto normalizedPath = Lower(fs::path(path).lexically_normal().string());
-            for (const auto &entry: documents_)
-                if (Lower(fs::path(entry.second.path).lexically_normal().string()) == normalizedPath)
-                    return SharedSourceIndex(entry.second);
-
-            std::error_code error;
-            const auto writeTime = fs::last_write_time(path, error);
-            if (error) return {};
-            const auto size = fs::file_size(path, error);
-            if (error) return {};
-            if (const auto cached = sourceIndexCache_.find(normalizedPath); cached != sourceIndexCache_.end() &&
-                cached->second.writeTime == writeTime && cached->second.size == size)
-                return cached->second.index;
-
-            auto source = ReadFile(path);
-            if (source.size() != size) return {};
-            auto index = std::make_shared<DocumentSourceIndex>(BuildDocumentSourceIndex(*lexerEngine_.engine, source));
-            sourceIndexCache_[normalizedPath] = {writeTime, size, index};
-            return index;
+            return documents_.SourceIndexForPath(path, SourceIndexBuilder());
         }
 
-        void MergeLexicalSymbols(const Document &document, const bool replaceDocumentSymbols) {
-            if (replaceDocumentSymbols) {
-                const auto documentPath = Lower(fs::path(document.path).lexically_normal().string());
-                std::erase_if(symbols_, [&](const Symbol &symbol) {
-                    return symbol.sourceIndexed &&
-                           Lower(fs::path(symbol.path).lexically_normal().string()) == documentPath;
-                });
+        const std::string &PathKey(const std::string &path) const {
+            if (const auto found = pathKeyCache_.find(path); found != pathKeyCache_.end()) return found->second;
+            return pathKeyCache_.emplace(path, path_utils::Key(fs::path(path))).first->second;
+        }
+
+        const std::string &DocumentPathKey(const Document &document) const {
+            return document.pathKey.empty() ? PathKey(document.path) : document.pathKey;
+        }
+
+        void SetDocumentsAnalysisCurrent(const bool current) {
+            documentAnalysisCurrent_.clear();
+            for (auto &entry : documents_) {
+                const auto &pathKey = DocumentPathKey(entry.second);
+                const auto [found, inserted] = documentAnalysisCurrent_.emplace(pathKey, current);
+                if (!inserted) found->second = found->second && current;
             }
-            std::unordered_set<std::string> symbolKeys;
-            symbolKeys.reserve(symbols_.size());
-            for (const auto &symbol: symbols_)
-                symbolKeys.insert(SymbolKey(symbol));
-            std::vector<Symbol> lexical;
-            AddLexicalSymbols(document, SourceIndex(document), lexical);
-            for (auto &symbol: lexical)
-                if (symbolKeys.insert(SymbolKey(symbol)).second)
+        }
+
+        bool IsDocumentAnalysisCurrent(const Document &document) const {
+            const auto current = documentAnalysisCurrent_.find(DocumentPathKey(document));
+            return current != documentAnalysisCurrent_.end() && current->second;
+        }
+
+        std::pair<Position, Position> CompilerLocationRange(const Symbol &symbol) const {
+            const auto line = symbol.row > 0 ? static_cast<std::size_t>(symbol.row - 1) : 0;
+            const auto sourceIndex = SourceIndexForPath(symbol.path);
+            auto character = std::size_t{0};
+            auto utf8Positions = positionEncoding_ == "utf-8";
+            if (sourceIndex) {
+                const auto lineStart = angelscript_lsp::source_index::LineStart(*sourceIndex, line);
+                const auto lineEnd = angelscript_lsp::source_index::LineEnd(*sourceIndex, lineStart);
+                const auto byteColumn = static_cast<std::size_t>(std::max(0, symbol.column - 1));
+                const auto offset = lineStart + std::min(byteColumn, lineEnd - lineStart);
+                character = PositionAt(*sourceIndex, offset).character;
+                utf8Positions = sourceIndex->utf8Positions;
+            }
+            const auto endCharacter = character + angelscript_lsp::source_index::CharacterLength(
+                symbol.name, utf8Positions);
+            return {{line, character}, {line, endCharacter}};
+        }
+
+        void RebuildSymbolNameIndex() {
+            std::vector<std::string> names;
+            names.reserve(symbols_.size());
+            classHierarchyCache_.clear();
+            classResolutionCache_.clear();
+            symbolNamespaces_.clear();
+            for (const auto& symbol : symbols_) {
+                names.push_back(symbol.name);
+                if (symbol.kind != "class" && symbol.kind != "interface" && symbol.kind != "struct" &&
+                    symbol.kind != "enum" && symbol.kind != "funcdef" && symbol.kind != "function" &&
+                    symbol.kind != "global")
+                    continue;
+                auto end = symbol.owner.find("::");
+                while (end != std::string::npos) {
+                    symbolNamespaces_.insert(symbol.owner.substr(0, end));
+                    end = symbol.owner.find("::", end + 2);
+                }
+                if (!symbol.owner.empty()) symbolNamespaces_.insert(symbol.owner);
+            }
+            symbolNameIndex_.Rebuild(names);
+        }
+
+        void MergeLexicalSymbols(const Document &document, const bool replaceDocumentSymbols,
+                                 const bool rebuildNameIndex = true,
+                                 std::unordered_set<std::string> *sharedSymbolKeys = nullptr) {
+            bool symbolsChanged = false;
+            if (replaceDocumentSymbols) {
+                const auto &documentPath = DocumentPathKey(document);
+                symbolsChanged = std::erase_if(symbols_, [&](const Symbol &symbol) {
+                    return symbol.sourceIndexed && symbol.pathKey == documentPath;
+                }) != 0;
+            }
+            std::unordered_set<std::string> localSymbolKeys;
+            if (!sharedSymbolKeys) {
+                localSymbolKeys.reserve(symbols_.size());
+                for (const auto &symbol: symbols_)
+                    localSymbolKeys.insert(SymbolKey(symbol));
+                sharedSymbolKeys = &localSymbolKeys;
+            }
+            auto lexical = angelscript_lsp::compiler::lexical_symbols::Compute(SourceIndex(document), document.path);
+            for (auto &analysisSymbol : lexical) {
+                Symbol symbol(std::move(analysisSymbol), true);
+                if (sharedSymbolKeys->insert(SymbolKey(symbol)).second) {
                     symbols_.push_back(std::move(symbol));
+                    symbolsChanged = true;
+                }
+            }
+            if (symbolsChanged && rebuildNameIndex) RebuildSymbolNameIndex();
         }
 
         void RefreshLexicalSymbols(const Document &document) {
@@ -1262,58 +980,36 @@ namespace {
         }
 
         bool ReadMessage(std::string &payload) {
-            std::string line;
-            std::size_t length = 0;
-            bool foundLength = false;
-            while (std::getline(input_, line)) {
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (line.empty()) break;
-                const auto colon = line.find(':');
-                if (colon == std::string::npos) continue;
-                if (Lower(line.substr(0, colon)) == "content-length") {
-                    try {
-                        length = std::stoull(line.substr(colon + 1));
-                        foundLength = true;
-                    } catch (...) { return false; }
-                }
-            }
-            if (input_.eof() || !foundLength || length > MaximumMessageSize) return false;
-            payload.assign(length, '\0');
-            input_.read(payload.data(), static_cast<std::streamsize>(length));
-            return static_cast<std::size_t>(input_.gcount()) == length;
+            return angelscript_lsp::lsp_protocol::ReadMessage(input_, payload);
         }
 
         void Send(const std::string &message) {
             Trace("sending response (" + std::to_string(message.size()) + " bytes)");
-            output_ << "Content-Length: " << message.size() << "\r\n\r\n" << message << std::flush;
+            angelscript_lsp::lsp_protocol::WriteMessage(output_, message);
         }
 
         void SendResponse(const std::string &id, const std::string &result) {
-            Send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}");
+            Send(angelscript_lsp::lsp_protocol::Response(id, result));
         }
 
         void SendError(const std::string &id, const int code, const std::string &message) {
-            Send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" + std::to_string(code) +
-                 ",\"message\":" + JsonQuote(message) + "}}");
+            Send(angelscript_lsp::lsp_protocol::Error(id, code, message));
         }
 
         void Notify(const std::string &method, const std::string &params) {
-            Send("{\"jsonrpc\":\"2.0\",\"method\":" + JsonQuote(method) + ",\"params\":" + params + "}");
+            Send(angelscript_lsp::lsp_protocol::Notification(method, params));
         }
 
-        static std::string RequestId(const jsonxx::Object &message) {
-            if (!message.has<jsonxx::Value>("id")) return "null";
+        static std::string IdString(const jsonxx::Value &value) {
             std::ostringstream output;
-            output << message.get<jsonxx::Value>("id");
+            output << value;
             return output.str();
         }
 
-        void HandleMessage(const jsonxx::Object &message) {
-            const auto method = StringField(message, "method");
+        void HandleMessage(const jsonxx::Object &message, const std::string &method,
+                           const std::string &id, const bool hasId) {
             Trace("request: " + method);
             if (method.empty()) return;
-            const auto id = RequestId(message);
-            const bool hasId = message.has<jsonxx::Value>("id");
             const jsonxx::Object params = message.has<jsonxx::Object>("params")
                                               ? message.get<jsonxx::Object>("params")
                                               : jsonxx::Object();
@@ -1331,6 +1027,9 @@ namespace {
                 return;
             }
             if (method == "exit") {
+                if (initialized_ && (!hasAnalysis_ || analysisRevision_ != documentRevision_ ||
+                                     analysisDebounceDeadline_))
+                    WaitForCurrentAnalysis("null");
                 exitNotificationReceived_ = true;
                 running_ = false;
                 return;
@@ -1345,16 +1044,31 @@ namespace {
                 SendError(id, -32600, "Server already initialized.");
                 return;
             }
-            std::string rootUri = StringField(params, "rootUri");
-            if (rootUri.empty() && params.has<jsonxx::Array>("workspaceFolders")) {
+            std::string rootUri;
+            if (params.has<jsonxx::Array>("workspaceFolders")) {
                 const auto &folders = params.get<jsonxx::Array>("workspaceFolders");
                 if (folders.size() > 0 && folders.has<jsonxx::Object>(0))
                     rootUri = StringField(folders.get<jsonxx::Object>(0), "uri");
             }
+            if (rootUri.empty()) rootUri = StringField(params, "rootUri");
             if (!rootUri.empty()) root_ = PathFromUri(rootUri);
-            if (params.has<jsonxx::String>("rootPath")) root_ = params.get<jsonxx::String>("rootPath");
+            else if (params.has<jsonxx::String>("rootPath")) root_ = params.get<jsonxx::String>("rootPath");
             if (params.has<jsonxx::Object>("capabilities")) {
                 const auto capabilities = params.get<jsonxx::Object>("capabilities");
+                if (capabilities.has<jsonxx::Object>("general")) {
+                    const auto general = capabilities.get<jsonxx::Object>("general");
+                    if (general.has<jsonxx::Array>("positionEncodings")) {
+                        const auto encodings = general.get<jsonxx::Array>("positionEncodings");
+                        for (unsigned int index = 0; index < encodings.size(); ++index) {
+                            if (!encodings.has<jsonxx::String>(index)) continue;
+                            const auto encoding = encodings.get<jsonxx::String>(index);
+                            if (encoding == "utf-8" || encoding == "utf-16") {
+                                positionEncoding_ = encoding;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (capabilities.has<jsonxx::Object>("textDocument")) {
                     const auto textDocument = capabilities.get<jsonxx::Object>("textDocument");
                     if (textDocument.has<jsonxx::Object>("documentSymbol")) {
@@ -1362,31 +1076,30 @@ namespace {
                         hierarchicalDocumentSymbols_ = BooleanField(documentSymbol, "hierarchicalDocumentSymbolSupport",
                                                                     false);
                     }
+                    if (textDocument.has<jsonxx::Object>("hover")) {
+                        const auto hover = textDocument.get<jsonxx::Object>("hover");
+                        if (hover.has<jsonxx::Array>("contentFormat"))
+                            hoverMarkdownSupport_ = SupportsMarkdown(hover.get<jsonxx::Array>("contentFormat"));
+                    }
+                    if (textDocument.has<jsonxx::Object>("completion")) {
+                        const auto completion = textDocument.get<jsonxx::Object>("completion");
+                        if (completion.has<jsonxx::Object>("completionItem")) {
+                            const auto completionItem = completion.get<jsonxx::Object>("completionItem");
+                            completionSnippetSupport_ = BooleanField(completionItem, "snippetSupport", false);
+                            if (completionItem.has<jsonxx::Array>("documentationFormat"))
+                                completionMarkdownSupport_ = SupportsMarkdown(
+                                    completionItem.get<jsonxx::Array>("documentationFormat"));
+                        }
+                    }
                 }
             }
             LoadWorkspaceConfiguration();
             if (params.has<jsonxx::Object>("initializationOptions")) Configure(
                 params.get<jsonxx::Object>("initializationOptions"));
             initialized_ = true;
-            std::string triggers;
-            for (char character = 'a'; character <= 'z'; ++character)
-                triggers += (triggers.empty() ? "" : ",") + JsonQuote(std::string(1, character));
-            for (char character = 'A'; character <= 'Z'; ++character) triggers += "," + JsonQuote(
-                                                                          std::string(1, character));
-            for (char character = '0'; character <= '9'; ++character) triggers += "," + JsonQuote(
-                                                                          std::string(1, character));
-            triggers += ",\"_\",\".\",\":\",\"@\"";
-            SendResponse(id,
-                         "{\"capabilities\":{\"textDocumentSync\":2,\"completionProvider\":{\"triggerCharacters\":[" +
-                         triggers +
-                         "]},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,"
-                         "\"documentHighlightProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\",\"]},"
-                         "\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"foldingRangeProvider\":true,"
-                         "\"selectionRangeProvider\":true,\"inlayHintProvider\":true,"
-                         "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"property\",\"number\",\"string\",\"comment\",\"operator\",\"class\",\"interface\",\"struct\",\"enum\",\"enumMember\",\"parameter\",\"method\",\"namespace\"],\"tokenModifiers\":[\"nativeApi\"]},\"full\":true}},"
-                         "\"serverInfo\":{\"name\":\"CopperCube AngelScript LSP Worker\"}}");
+            SendResponse(id, angelscript_lsp::lsp_protocol::InitializeResult(positionEncoding_));
             if (!configurationError_.empty()) {
-                Notify("window/logMessage", "{\"type\":1,\"message\":" + JsonQuote(configurationError_) + "}");
+                Notify("window/logMessage", analysis_json::LogMessageJson(1, configurationError_));
             }
         }
 
@@ -1396,10 +1109,12 @@ namespace {
                                                : supplied;
             if (options.has<jsonxx::Array>("apiDirectories")) {
                 apiDirectories_ = ReadStringArray(options, "apiDirectories");
-                apiDirectoriesConfigured_ = !apiDirectories_.empty();
+                nativeApiSourcePathsCache_.reset();
             }
-            if (options.has<jsonxx::Array>("defaultApiDirectories"))
+            if (options.has<jsonxx::Array>("defaultApiDirectories")) {
                 defaultApiDirectories_ = ReadStringArray(options, "defaultApiDirectories");
+                nativeApiSourcePathsCache_.reset();
+            }
             if (options.has<jsonxx::Array>("modules")) {
                 modules_.clear();
                 const auto &modules = options.get<jsonxx::Array>("modules");
@@ -1410,6 +1125,8 @@ namespace {
                 }
             }
             analyzeOnChange_ = BooleanField(options, "analyzeOnChange", analyzeOnChange_);
+            if (options.has<jsonxx::Number>("analysisDebounceMs"))
+                analysisDebounceMs_ = std::clamp(IntegerField(options, "analysisDebounceMs"), 0, 5000);
             enableDiagnostics_ = BooleanField(options, "enableDiagnostics", enableDiagnostics_);
             if (options.has<jsonxx::Number>("maxCompletionItems"))
                 maxCompletionItems_ = std::clamp(IntegerField(options, "maxCompletionItems"), 1, 2000);
@@ -1421,7 +1138,7 @@ namespace {
             for (const auto &candidate: {preferred, alternate}) {
                 if (!fs::is_regular_file(candidate)) continue;
                 jsonxx::Object configuration;
-                if (configuration.parse(ReadFile(candidate.string())))
+                if (configuration.parse(path_utils::ReadFile(candidate)))
                     Configure(configuration);
                 else
                     configurationError_ = "Could not parse " + candidate.filename().string() +
@@ -1431,16 +1148,25 @@ namespace {
         }
 
         void HandleNotification(const std::string &method, const jsonxx::Object &params) {
-            if (method == "initialized") AnalyzeAndPublish();
+            if (method == "initialized") DebounceAnalysis();
             else if (method == "textDocument/didOpen") OpenDocument(params);
             else if (method == "textDocument/didChange") ChangeDocument(params);
             else if (method == "textDocument/didClose") CloseDocument(params);
-            else if (method == "textDocument/didSave") AnalyzeAndPublish();
+            else if (method == "textDocument/didSave") {
+                SetDocumentsAnalysisCurrent(false);
+                ++documentRevision_;
+                DebounceAnalysis();
+            }
             else if (method == "workspace/didChangeConfiguration") {
                 if (params.has<jsonxx::Object>("settings")) Configure(params.get<jsonxx::Object>("settings"));
-                AnalyzeAndPublish();
+                SetDocumentsAnalysisCurrent(false);
+                ++documentRevision_;
+                DebounceAnalysis();
             } else if (method == "workspace/didChangeWatchedFiles") {
-                AnalyzeAndPublish();
+                nativeApiSourcePathsCache_.reset();
+                SetDocumentsAnalysisCurrent(false);
+                ++documentRevision_;
+                DebounceAnalysis();
             }
         }
 
@@ -1452,7 +1178,10 @@ namespace {
             documents_[uri] = {
                 uri, PathFromUri(uri), StringField(textDocument, "text"), IntegerField(textDocument, "version")
             };
-            AnalyzeAndPublish();
+            documents_[uri].pathKey = PathKey(documents_[uri].path);
+            SetDocumentsAnalysisCurrent(false);
+            ++documentRevision_;
+            DebounceAnalysis();
         }
 
         void ChangeDocument(const jsonxx::Object &params) {
@@ -1462,6 +1191,7 @@ namespace {
             auto found = documents_.find(uri);
             if (found == documents_.end()) return;
             found->second.version = IntegerField(textDocument, "version", found->second.version);
+            bool changed = false;
             const auto &changes = params.get<jsonxx::Array>("contentChanges");
             for (unsigned int index = 0; index < changes.size(); ++index) {
                 if (!changes.has<jsonxx::Object>(index)) continue;
@@ -1469,35 +1199,40 @@ namespace {
                 const auto inserted = StringField(change, "text");
                 if (!change.has<jsonxx::Object>("range")) {
                     found->second.text = inserted;
-                    found->second.sourceIndex.reset();
+                    changed = true;
                     continue;
                 }
                 const auto range = change.get<jsonxx::Object>("range");
                 if (!range.has<jsonxx::Object>("start") || !range.has<jsonxx::Object>("end")) continue;
-                const auto &sourceIndex = SourceIndex(found->second);
-                const auto start = OffsetAt(sourceIndex, ReadPosition(range.get<jsonxx::Object>("start")));
-                const auto end = OffsetAt(sourceIndex, ReadPosition(range.get<jsonxx::Object>("end")));
+                const auto start = angelscript_lsp::source_index::OffsetAt(
+                    found->second.text, ReadPosition(range.get<jsonxx::Object>("start")), positionEncoding_ == "utf-8");
+                const auto end = angelscript_lsp::source_index::OffsetAt(
+                    found->second.text, ReadPosition(range.get<jsonxx::Object>("end")), positionEncoding_ == "utf-8");
                 found->second.text.replace(start, end >= start ? end - start : 0, inserted);
-                found->second.sourceIndex.reset();
+                changed = true;
             }
-            RefreshLexicalSymbols(found->second);
-            for (auto &entry: documents_) entry.second.analysisCurrent = false;
-            if (analyzeOnChange_) AnalyzeAndPublish();
+            if (changed) ++found->second.revision;
+            if (!analyzeOnChange_) RefreshLexicalSymbols(found->second);
+            SetDocumentsAnalysisCurrent(false);
+            ++documentRevision_;
+            if (analyzeOnChange_) DebounceAnalysis();
         }
 
         void CloseDocument(const jsonxx::Object &params) {
             if (!params.has<jsonxx::Object>("textDocument")) return;
             const auto uri = StringField(params.get<jsonxx::Object>("textDocument"), "uri");
             documents_.erase(uri);
+            SetDocumentsAnalysisCurrent(false);
             diagnosticUris_.erase(uri);
             Notify("textDocument/publishDiagnostics", "{\"uri\":" + JsonQuote(uri) + ",\"diagnostics\":[]}");
-            AnalyzeAndPublish();
+            ++documentRevision_;
+            DebounceAnalysis();
         }
 
         AnalysisRequest BuildAnalysisRequest() const {
             AnalysisRequest request;
             request.root = root_;
-            request.apiDirectoriesProvided = apiDirectoriesConfigured_ || !apiDirectories_.empty();
+            request.apiDirectoriesProvided = !apiDirectories_.empty();
             request.apiDirectories = apiDirectories_;
             request.defaultApiDirectories = defaultApiDirectories_;
             request.modules = modules_;
@@ -1506,34 +1241,25 @@ namespace {
             return request;
         }
 
-        void AnalyzeAndPublish() {
-            Trace("analysis started");
-            AnalysisResult result;
-            {
-                CoutToStderr redirect;
-                try {
-                    AnalysisEngine engine;
-                    result = AnalyzeAngelScriptRequest(BuildAnalysisRequest(), &engine);
-                } catch (const std::exception &exception) {
-                    Trace(std::string("analysis exception: ") + exception.what());
-                    result.error = exception.what();
-                } catch (...) {
-                    Trace("analysis exception: unknown");
-                    result.error = "Unknown analysis failure.";
-                }
-            }
+        void ApplyAnalysisResult(AnalysisResult result, const std::uint64_t revision) {
             Trace("analysis completed");
-            for (auto &entry: documents_) entry.second.analysisCurrent = true;
+            analysisRevision_ = revision;
+            hasAnalysis_ = true;
+            analyzedSourcePaths_.clear();
+            for (const auto &module : result.modules)
+                for (const auto &path : module.sources)
+                    analyzedSourcePaths_.emplace(PathKey(path), path);
+            SetDocumentsAnalysisCurrent(true);
             if (!result.error.empty()) {
-                Notify("window/logMessage", "{\"type\":1,\"message\":" + JsonQuote(result.error) + "}");
+                Notify("window/logMessage", analysis_json::LogMessageJson(1, result.error));
             }
             if (result.engineReady && !initialAnalysisReported_) {
                 const auto apiFileCount = result.nativeApiFiles.size();
                 const auto moduleCount = result.modules.size();
-                Notify("window/logMessage", "{\"type\":3,\"message\":" + JsonQuote(
-                                                "AngelScript analysis engine started successfully; registered " +
-                                                std::to_string(apiFileCount) + " native API file(s) and analyzed " +
-                                                std::to_string(moduleCount) + " module(s).") + "}");
+                const auto message = "AngelScript analysis engine started successfully; registered " +
+                                     std::to_string(apiFileCount) + " native API file(s) and analyzed " +
+                                     std::to_string(moduleCount) + " module(s).";
+                Notify("window/logMessage", analysis_json::LogMessageJson(3, message));
                 for (const auto &module: result.modules) {
                     const auto &name = module.name.empty() ? std::string("unnamed") : module.name;
                     std::string message = module.success
@@ -1548,19 +1274,40 @@ namespace {
                     }
                     for (const auto &diagnostic: module.diagnostics)
                         message += " Diagnostic: " + diagnostic;
-                    Notify("window/logMessage", "{\"type\":" + std::to_string(module.success ? 3 : 1) +
-                                                ",\"message\":" + JsonQuote(message) + "}");
+                    Notify("window/logMessage", analysis_json::LogMessageJson(module.success ? 3 : 1, message));
                 }
                 initialAnalysisReported_ = true;
             }
+            compilerReferences_.clear();
+            compilerTargetIdentityCache_.clear();
+            for (auto &reference : result.references)
+            {
+                const auto key = PathKey(reference.path);
+                for (auto &target : reference.targets)
+                    if (!target.path.empty()) target.pathKey = PathKey(target.path);
+                compilerReferences_[key].push_back(std::move(reference));
+            }
+            for (auto &[path, references] : compilerReferences_)
+            {
+                static_cast<void>(path);
+                std::ranges::sort(references, [](const AnalysisStatementReferences &left,
+                                                  const AnalysisStatementReferences &right)
+                {
+                    return std::tie(left.row, left.column, left.endRow, left.endColumn) <
+                           std::tie(right.row, right.column, right.endRow, right.endColumn);
+                });
+            }
             symbols_.clear();
-            conversionHints_.clear();
+            symbolNameIndex_.Rebuild({});
+            conversionHintsByPath_.clear();
             symbols_.reserve(result.symbols.size());
             for (auto &symbol: result.symbols)
                 symbols_.emplace_back(std::move(symbol), false);
             for (const auto &conversion: result.conversions) {
-                if (conversion.targetType.empty()) continue;
-                conversionHints_.push_back({conversion.path, conversion.offset, conversion.targetType});
+                if (conversion.path.empty() || conversion.targetType.empty()) continue;
+                const auto &pathKey = PathKey(conversion.path);
+                conversionHintsByPath_[pathKey].push_back(
+                    {conversion.offset, conversion.targetType});
             }
             std::set<std::string> refreshedSnapshotPaths;
             for (const auto &symbol: symbols_) {
@@ -1569,19 +1316,22 @@ namespace {
                     continue;
                 auto sourceIndex = SourceIndexForPath(symbol.path);
                 if (!sourceIndex || sourceIndex->sourceText.empty()) continue;
-                const auto normalizedPath = Lower(fs::path(symbol.path).lexically_normal().string());
+                const auto &normalizedPath = symbol.pathKey;
                 if (refreshedSnapshotPaths.insert(normalizedPath).second) {
                     std::erase_if(reflectedFunctionSnapshots_,
                                   [&](const ReflectedFunctionSnapshot &previous) {
-                                      return Lower(fs::path(previous.function.path).
-                                                 lexically_normal().string()) ==
-                                             normalizedPath;
+                                      return previous.function.pathKey == normalizedPath;
                                   });
                 }
                 reflectedFunctionSnapshots_.push_back({symbol, std::move(sourceIndex)});
             }
+            std::unordered_set<std::string> symbolKeys;
+            symbolKeys.reserve(symbols_.size());
+            for (const auto &symbol: symbols_)
+                symbolKeys.insert(SymbolKey(symbol));
             for (const auto &entry: documents_)
-                MergeLexicalSymbols(entry.second, false);
+                MergeLexicalSymbols(entry.second, false, false, &symbolKeys);
+            RebuildSymbolNameIndex();
             if (!enableDiagnostics_) {
                 if (!result.engineReady && !result.error.empty()) {
                     PublishFailureDiagnostic(result.error);
@@ -1607,7 +1357,7 @@ namespace {
             std::set<std::string> uris = diagnosticUris_;
             for (const auto &document: documents_) uris.insert(document.first);
             for (const auto &uri: uris)
-                Notify("textDocument/publishDiagnostics", "{\"uri\":" + JsonQuote(uri) + ",\"diagnostics\":[]}");
+                Notify("textDocument/publishDiagnostics", analysis_json::PublishDiagnosticsJson(uri, "[]"));
             diagnosticUris_.clear();
         }
 
@@ -1615,15 +1365,18 @@ namespace {
             std::set<std::string> currentUris;
             for (const auto &entry: documents_) {
                 const auto &uri = entry.first;
-                const auto document = entry.second;
-                constexpr int line = 0;
-                const std::string item = "{\"range\":{\"start\":{\"line\":" + std::to_string(line) +
-                                         ",\"character\":0},\"end\":{\"line\":" + std::to_string(line) +
-                                         ",\"character\":1}},\"severity\":1,\"source\":\"AngelScript\",\"message\":" +
-                                         JsonQuote(message) + "}";
-                Notify("textDocument/publishDiagnostics", "{\"uri\":" + JsonQuote(uri) +
-                                                          ",\"version\":" + std::to_string(document.version) +
-                                                          ",\"diagnostics\":[" + item + "]}");
+                const auto &document = entry.second;
+                const Position start{0, 0};
+                const Position end{0, 1};
+                const auto item = analysis_json::JsonObjectBuilder()
+                    .Raw("range", RangeJson(start, end))
+                    .Number("severity", 1)
+                    .String("source", "AngelScript")
+                    .String("message", message)
+                    .Finish();
+                const auto diagnostics = analysis_json::JsonArrayBuilder().Raw(item).Finish();
+                Notify("textDocument/publishDiagnostics",
+                       analysis_json::PublishDiagnosticsJson(uri, diagnostics, document.version));
                 currentUris.insert(uri);
             }
             diagnosticUris_ = std::move(currentUris);
@@ -1644,66 +1397,66 @@ namespace {
                 const auto &path = diagnostic.path;
                 if (path.empty()) continue;
                 const auto uri = UriFromPath(path);
-                const auto source = SourceForPath(path);
+                const auto sourceIndex = SourceIndexForPath(path);
                 const int line = std::max(0, diagnostic.row - 1);
                 const int columnBytes = std::max(0, diagnostic.column - 1);
-                const auto lineText = LineText(source, static_cast<std::size_t>(line));
-                const auto character = Utf16LengthForByteColumn(lineText, static_cast<std::size_t>(columnBytes));
+                const auto lineText = sourceIndex
+                                          ? angelscript_lsp::source_index::LineText(
+                                                *sourceIndex, static_cast<std::size_t>(line))
+                                          : std::string{};
+                const auto positionAtByteColumn = [&](const std::size_t byteColumn) {
+                    if (!sourceIndex) return std::size_t{0};
+                    const auto lineStart = angelscript_lsp::source_index::LineStart(
+                        *sourceIndex, static_cast<std::size_t>(line));
+                    const auto offset = lineStart + std::min(byteColumn, lineText.size());
+                    return PositionAt(*sourceIndex, offset).character;
+                };
+                const auto character = positionAtByteColumn(static_cast<std::size_t>(columnBytes));
                 std::size_t tokenEndBytes = std::min<std::size_t>(static_cast<std::size_t>(columnBytes),
                                                                   lineText.size());
                 while (tokenEndBytes < lineText.size()) {
                     const auto value = static_cast<unsigned char>(lineText[tokenEndBytes]);
-                    if (!(std::isalnum(value) || value == '_')) break;
+                    if (!IdentifierPart(value)) break;
                     ++tokenEndBytes;
                 }
                 const auto end = tokenEndBytes > static_cast<std::size_t>(columnBytes)
-                                     ? Utf16LengthForByteColumn(lineText, tokenEndBytes)
-                                     : character + (character < Utf16Length(lineText, 0, lineText.size()) ? 1 : 0);
+                                     ? positionAtByteColumn(tokenEndBytes)
+                                     : character + (character < (sourceIndex
+                                         ? angelscript_lsp::source_index::CharacterLength(
+                                               lineText, sourceIndex->utf8Positions)
+                                         : 0) ? 1 : 0);
                 const auto severity = diagnostic.severity == 2 ? 2 : 1;
-                const std::string item = "{\"range\":{\"start\":{\"line\":" + std::to_string(line) +
-                                         ",\"character\":" + std::to_string(character) + "},\"end\":{\"line\":" +
-                                         std::to_string(line) + ",\"character\":" + std::to_string(end) +
-                                         "}},\"severity\":" +
-                                         std::to_string(severity) + ",\"source\":\"AngelScript\",\"message\":" +
-                                         JsonQuote(diagnostic.message.empty()
-                                                       ? "AngelScript compiler diagnostic."
-                                                       : diagnostic.message) + "}";
+                const Position start{static_cast<std::size_t>(line), static_cast<std::size_t>(character)};
+                const Position finish{static_cast<std::size_t>(line), static_cast<std::size_t>(end)};
+                const auto message = diagnostic.message.empty()
+                                         ? std::string("AngelScript compiler diagnostic.")
+                                         : diagnostic.message;
+                const auto item = analysis_json::JsonObjectBuilder()
+                    .Raw("range", RangeJson(start, finish))
+                    .Number("severity", severity)
+                    .String("source", "AngelScript")
+                    .String("message", message)
+                    .Finish();
                 diagnosticsByUri[uri].push_back(item);
             }
             std::set<std::string> currentUris;
             for (const auto &entry: diagnosticsByUri) {
-                std::string diagnostics = "[";
-                for (std::size_t index = 0; index < entry.second.size(); ++index) {
-                    if (index) diagnostics += ',';
-                    diagnostics += entry.second[index];
+                analysis_json::JsonArrayBuilder diagnostics;
+                for (const auto &diagnostic : entry.second) {
+                    diagnostics.Raw(diagnostic);
                 }
-                diagnostics += ']';
                 const auto document = documents_.find(entry.first);
-                const std::string version = document == documents_.end()
-                                                ? ""
-                                                : ",\"version\":" + std::to_string(document->second.version);
+                const auto version = document == documents_.end()
+                                         ? std::optional<int>{}
+                                         : std::optional<int>{document->second.version};
                 Notify("textDocument/publishDiagnostics",
-                       "{\"uri\":" + JsonQuote(entry.first) + version + ",\"diagnostics\":" + diagnostics + "}");
+                       analysis_json::PublishDiagnosticsJson(entry.first, diagnostics.Finish(), version));
                 currentUris.insert(entry.first);
             }
             for (const auto &uri: diagnosticUris_)
                 if (!currentUris.contains(uri))
-                    Notify("textDocument/publishDiagnostics", "{\"uri\":" + JsonQuote(uri) + ",\"diagnostics\":[]}");
+                    Notify("textDocument/publishDiagnostics", analysis_json::PublishDiagnosticsJson(uri, "[]"));
             diagnosticUris_ = std::move(currentUris);
-        }
-
-        static std::string LineText(const std::string &text, const std::size_t line) {
-            const auto start = LineStart(text, line);
-            if (start >= text.size()) return {};
-            return text.substr(start, LineEnd(text, start) - start);
-        }
-
-        std::string SourceForPath(const std::string &path) const {
-            const auto normalized = Lower(fs::path(path).lexically_normal().string());
-            for (const auto &entry: documents_)
-                if (Lower(fs::path(entry.second.path).lexically_normal().string()) == normalized) return entry.second.
-                        text;
-            return ReadFile(path);
         }
 
         std::string UriForPath(const std::string &path) const {
@@ -1722,40 +1475,41 @@ namespace {
             AccessContext access;
             std::string enclosingClass;
             std::vector<const Symbol *> candidates;
+            std::vector<const AnalysisReferenceTarget *> compilerTargets;
             bool ambiguousContext = false;
             bool allCandidatesCurrent = true;
+        };
+
+        struct DeclarationLocation {
+            std::string path;
+            std::size_t start = 0;
+            std::size_t end = 0;
         };
 
         std::string ReflectedLocalType(const Document &document, const DocumentSourceIndex &sourceIndex,
                                        const ReceiverDeclaration &declaration,
                                        const std::string &localName) const {
-            if (!document.analysisCurrent || declaration.functionName.empty() || declaration.functionRow <= 0) return
+            if (!IsDocumentAnalysisCurrent(document) || declaration.functionName.empty() || declaration.functionRow <= 0) return
                     {};
-            const auto normalizedPath = Lower(fs::path(document.path).lexically_normal().string());
-            std::string inferredType;
-            bool ambiguousType = false;
-            const auto addType = [&](const std::string &type) {
-                if (type.empty()) return;
-                if (!inferredType.empty() && inferredType != type) ambiguousType = true;
-                inferredType = type;
-            };
+            const auto &normalizedPath = DocumentPathKey(document);
+            TypeConsensus typeConsensus;
             bool foundCurrentLocal = false;
             std::set<std::string> currentFunctionDetails;
             for (const auto &function: symbols_) {
                 if (function.sourceIndexed || (function.kind != "function" && function.kind != "method") ||
                     function.name != declaration.functionName || function.row != declaration.functionRow ||
                     function.path.empty() ||
-                    Lower(fs::path(function.path).lexically_normal().string()) != normalizedPath)
+                    function.pathKey != normalizedPath)
                     continue;
                 currentFunctionDetails.insert(function.detail);
                 for (const auto &local: function.locals) {
                     if (local.first != localName) continue;
                     foundCurrentLocal = true;
-                    addType(local.second);
+                    typeConsensus.Add(local.second);
                 }
             }
             if (currentFunctionDetails.size() > 1) return {};
-            if (foundCurrentLocal) return ambiguousType ? std::string{} : inferredType;
+            if (foundCurrentLocal) return typeConsensus.ambiguous ? std::string{} : typeConsensus.type;
 
             const auto statement = DeclarationStatementText(sourceIndex.tokens, sourceIndex.sourceText, declaration);
             const auto header = ReflectedFunctionHeader(sourceIndex, declaration.functionName, declaration.functionRow);
@@ -1766,7 +1520,7 @@ namespace {
                 if ((function.kind != "function" && function.kind != "method") ||
                     function.name != declaration.functionName || function.row != declaration.functionRow ||
                     function.path.empty() ||
-                    Lower(fs::path(function.path).lexically_normal().string()) != normalizedPath)
+                    function.pathKey != normalizedPath)
                     continue;
                 if (!snapshot.sourceIndex ||
                     ReflectedFunctionHeader(*snapshot.sourceIndex, function.name, function.row) != header)
@@ -1786,28 +1540,29 @@ namespace {
                 if (!declarationUnchanged) continue;
                 snapshotFunctionDetails.insert(function.detail);
                 for (const auto &local: function.locals)
-                    if (local.first == localName) addType(local.second);
+                    if (local.first == localName) typeConsensus.Add(local.second);
             }
             if (snapshotFunctionDetails.size() > 1) return {};
-            return ambiguousType ? std::string{} : inferredType;
+            return typeConsensus.ambiguous ? std::string{} : typeConsensus.type;
         }
 
         std::vector<const Symbol *> SymbolCandidates(const std::string &query,
                                                      const bool substring = false) const {
             std::vector<const Symbol *> candidates;
-            const auto normalizedQuery = substring ? Lower(query) : query;
-            for (const auto &symbol: symbols_) {
-                if (substring ? Lower(symbol.name).find(normalizedQuery) == std::string::npos
-                              : symbol.name != normalizedQuery)
-                    continue;
-                candidates.push_back(&symbol);
-            }
+            for (const auto index : symbolNameIndex_.Candidates(query, substring))
+                if (index < symbols_.size()) candidates.push_back(&symbols_[index]);
             return candidates;
         }
 
         std::string ClassIdentity(const Symbol &symbol) const {
             if (!symbol.type.empty()) return symbol.type;
             return symbol.owner.empty() ? symbol.name : symbol.owner + "::" + symbol.name;
+        }
+
+        using SymbolDeclarationKey = std::tuple<std::string, int, int>;
+
+        SymbolDeclarationKey DeclarationKey(const Symbol &symbol) const {
+            return {symbol.pathKey, symbol.row, symbol.column};
         }
 
         bool HasClassBody(const Symbol &symbol) const {
@@ -1827,57 +1582,63 @@ namespace {
             });
         }
 
-        bool ClassResolutionAmbiguous(const std::string &query) const {
+        const ClassResolutionFacts &ClassResolutionForQuery(const std::string &query) const {
+            if (const auto cached = classResolutionCache_.find(query); cached != classResolutionCache_.end())
+                return cached->second;
             const bool qualified = query.find("::") != std::string::npos;
-            std::vector<const Symbol *> candidates;
-            for (const auto &symbol: symbols_) {
+            const auto name = qualified ? query.substr(query.rfind("::") + 2) : query;
+            ClassResolutionFacts facts;
+            for (const auto *symbolPointer: SymbolCandidates(name)) {
+                const auto &symbol = *symbolPointer;
                 if (!IsClassType(symbol)) continue;
                 const auto qualifiedName = symbol.owner.empty() ? symbol.name : symbol.owner + "::" + symbol.name;
-                if (qualified ? (symbol.type != query && qualifiedName != query) : symbol.name != query)
-                    continue;
-                candidates.push_back(&symbol);
+                if (qualified ? (symbol.type != query && qualifiedName != query) : symbol.name != query) continue;
+                facts.candidates.push_back(symbolPointer);
             }
+            facts.ambiguous = ClassResolutionAmbiguous(facts.candidates, &facts.classBodies);
+            return classResolutionCache_.emplace(query, std::move(facts)).first->second;
+        }
+
+        bool ClassResolutionAmbiguous(const std::vector<const Symbol *> &candidates,
+                                     std::unordered_map<const Symbol *, bool> *classBodies = nullptr) const {
             if (candidates.empty()) return false;
             std::set<std::string> reflectedIdentities;
-            std::set<std::string> sourceDeclarations;
+            std::set<SymbolDeclarationKey> sourceDeclarations;
             for (const auto *candidate: candidates) {
                 if (!candidate->sourceIndexed) reflectedIdentities.insert(ClassIdentity(*candidate));
-                if (!candidate->sourceIndexed || candidate->path.empty() || !HasClassBody(*candidate)) continue;
-                sourceDeclarations.insert(Lower(fs::path(candidate->path).lexically_normal().string()) + "\n" +
-                                          std::to_string(candidate->row) + "\n" +
-                                          std::to_string(candidate->column));
+                if (!candidate->sourceIndexed || candidate->path.empty()) continue;
+                const bool hasBody = HasClassBody(*candidate);
+                if (classBodies) classBodies->emplace(candidate, hasBody);
+                if (hasBody) sourceDeclarations.insert(DeclarationKey(*candidate));
             }
             if (reflectedIdentities.size() > 1 || sourceDeclarations.size() > 1) return true;
             return false;
         }
 
+        bool ClassResolutionAmbiguous(const std::string &query) const {
+            return ClassResolutionForQuery(query).ambiguous;
+        }
+
         const Symbol *ResolveClassSymbol(const std::string &query, const std::string &currentPath) const {
-            if (ClassResolutionAmbiguous(query)) return nullptr;
-            const bool qualified = query.find("::") != std::string::npos;
-            std::vector<const Symbol *> candidates;
-            for (const auto &symbol: symbols_) {
-                if (!IsClassType(symbol)) continue;
-                const auto qualifiedName = symbol.owner.empty() ? symbol.name : symbol.owner + "::" + symbol.name;
-                if (qualified ? (symbol.type != query && qualifiedName != query) : symbol.name != query)
-                    continue;
-                candidates.push_back(&symbol);
-            }
-            if (candidates.empty()) return nullptr;
+            const auto &resolution = ClassResolutionForQuery(query);
+            auto candidates = resolution.candidates;
+            if (candidates.empty() || resolution.ambiguous) return nullptr;
 
             if (!currentPath.empty()) {
-                const auto normalizedPath = Lower(fs::path(currentPath).lexically_normal().string());
+                const auto &normalizedPath = PathKey(currentPath);
                 std::vector<const Symbol *> currentDocument;
                 std::ranges::copy_if(candidates, std::back_inserter(currentDocument),
                                      [&](const Symbol *symbol) {
                                          return symbol->sourceIndexed &&
-                                                Lower(fs::path(symbol->path).lexically_normal().string()) == normalizedPath;
+                                                symbol->pathKey == normalizedPath;
                                      });
                 if (!currentDocument.empty()) candidates = std::move(currentDocument);
             }
 
             std::vector<const Symbol *> sourceDefinitions;
             std::ranges::copy_if(candidates, std::back_inserter(sourceDefinitions), [&](const Symbol *symbol) {
-                return symbol->sourceIndexed && HasClassBody(*symbol);
+                const auto body = resolution.classBodies.find(symbol);
+                return symbol->sourceIndexed && body != resolution.classBodies.end() && body->second;
             });
             if (!sourceDefinitions.empty()) candidates = std::move(sourceDefinitions);
 
@@ -1894,17 +1655,20 @@ namespace {
 
         std::vector<std::string> ClassHierarchy(const std::string &className,
                                                 const std::string &currentPath) const {
+            const auto key = std::pair{className, PathKey(currentPath)};
+            if (const auto cached = classHierarchyCache_.find(key); cached != classHierarchyCache_.end())
+                return cached->second;
             std::vector<std::string> hierarchy;
             std::set<std::string> visited;
             const Symbol *current = ResolveClassSymbol(className, currentPath);
-            while (current && hierarchy.size() < symbols_.size()) {
+            while (current) {
                 const auto identity = ClassIdentity(*current);
                 if (!visited.insert(Lower(identity)).second) break;
                 hierarchy.push_back(identity);
                 if (current->baseType.empty()) break;
                 current = ResolveClassSymbol(current->baseType, currentPath);
             }
-            return hierarchy;
+            return classHierarchyCache_.emplace(key, std::move(hierarchy)).first->second;
         }
 
         std::size_t ClassMemberDepth(const Symbol &symbol, const std::vector<std::string> &hierarchy) const {
@@ -1916,9 +1680,9 @@ namespace {
 
         bool IsSourceLocal(const Symbol &symbol) const {
             if (!symbol.sourceIndexed || symbol.row <= 0 || symbol.column <= 0) return false;
-            const auto symbolPath = Lower(fs::path(symbol.path).lexically_normal().string());
+            const auto &symbolPath = symbol.pathKey;
             for (const auto &entry: documents_) {
-                if (Lower(fs::path(entry.second.path).lexically_normal().string()) != symbolPath) continue;
+                if (DocumentPathKey(entry.second) != symbolPath) continue;
                 const auto &sourceIndex = SourceIndex(entry.second);
                 const auto line = static_cast<std::size_t>(symbol.row - 1);
                 if (line >= sourceIndex.lineStarts.size()) return false;
@@ -1939,8 +1703,17 @@ namespace {
         }
 
         AccessContext ReceiverAt(const Document &document, const std::vector<Token> &tokens,
-                                 std::size_t memberIndex, const std::vector<ReceiverDeclaration> &declarations,
+                                 const std::size_t memberIndex, const std::vector<ReceiverDeclaration> &declarations,
                                  const std::vector<std::size_t> &matchingDelimiters = {}) const {
+            if (memberIndex > tokens.size()) return {};
+            const auto memberOffset = memberIndex < tokens.size() ? tokens[memberIndex].start : document.text.size();
+            return ReceiverAtAtOffset(document, tokens, memberIndex, memberOffset, declarations, matchingDelimiters);
+        }
+
+        AccessContext ReceiverAtAtOffset(const Document &document, const std::vector<Token> &tokens,
+                                         const std::size_t memberIndex, const std::size_t memberOffset,
+                                         const std::vector<ReceiverDeclaration> &declarations,
+                                         const std::vector<std::size_t> &matchingDelimiters = {}) const {
             AccessContext result;
             if (memberIndex == 0 || (tokens[memberIndex - 1].text != "." && tokens[memberIndex - 1].text != "::"))
                 return result;
@@ -1994,13 +1767,13 @@ namespace {
                 return result;
             }
             if (receiver == "this") {
-                result.owner = EnclosingClassAt(SourceIndex(document), tokens[memberIndex].start);
+                result.owner = EnclosingClassAt(SourceIndex(document), memberOffset);
                 return result;
             }
             if (receiverStart + 1 == receiverEnd) {
                 for (auto declaration = declarations.rbegin(); declaration != declarations.rend(); ++declaration) {
-                    if (declaration->name != receiver || declaration->start >= tokens[memberIndex].start ||
-                        declaration->scopeEnd <= tokens[memberIndex].start)
+                    if (declaration->name != receiver || declaration->start >= memberOffset ||
+                        declaration->scopeEnd <= memberOffset)
                         continue;
                     const auto reflectedType = ReflectedLocalType(document, SourceIndex(document), *declaration, receiver);
                     if (!reflectedType.empty()) {
@@ -2012,22 +1785,22 @@ namespace {
                     return result;
                 }
             }
-            const auto enclosingClass = EnclosingClassAt(SourceIndex(document), tokens[memberIndex].start);
+            const auto enclosingClass = EnclosingClassAt(SourceIndex(document), memberOffset);
             for (const auto &classOwner: ClassHierarchy(enclosingClass, document.path)) {
                 std::vector<const Symbol *> fields;
                 for (const auto *symbol: SymbolCandidates(receiver))
                     if (symbol->kind == "property" && IsClassMember(*symbol) && symbol->owner == classOwner &&
                         !symbol->type.empty() && !IsSourceLocal(*symbol))
                         fields.push_back(symbol);
-                const auto normalizedPath = Lower(fs::path(document.path).lexically_normal().string());
+                const auto &normalizedPath = DocumentPathKey(document);
                 const bool hasCurrentDeclaration = std::ranges::any_of(fields, [&](const Symbol *symbol) {
                     return symbol->sourceIndexed &&
-                        Lower(fs::path(symbol->path).lexically_normal().string()) == normalizedPath;
+                        symbol->pathKey == normalizedPath;
                 });
                 std::set<std::string> fieldTypes;
                 for (const auto *field: fields) {
                     if (hasCurrentDeclaration && (!field->sourceIndexed ||
-                        Lower(fs::path(field->path).lexically_normal().string()) != normalizedPath))
+                        field->pathKey != normalizedPath))
                         continue;
                     fieldTypes.insert(field->type);
                 }
@@ -2102,10 +1875,417 @@ namespace {
             return local;
         }
 
+        std::optional<std::size_t> CallArgumentCount(const DocumentSourceIndex &sourceIndex,
+                                                     const std::size_t tokenIndex) const {
+            const auto open = tokenIndex + 1;
+            if (open >= sourceIndex.tokens.size() || sourceIndex.tokens[open].text != "(") return std::nullopt;
+            if (sourceIndex.matchingDelimiters.size() != sourceIndex.tokens.size()) return std::nullopt;
+            const auto close = sourceIndex.matchingDelimiters[open];
+            if (close <= open || close >= sourceIndex.tokens.size()) return std::nullopt;
+            if (close == open + 1) return 0;
+            std::size_t count = 1;
+            bool hasArgument = false;
+            for (std::size_t index = open + 1; index < close; ++index) {
+                const auto &text = sourceIndex.tokens[index].text;
+                if (text == "(" || text == "[" || text == "{") {
+                    const auto nested = sourceIndex.matchingDelimiters[index];
+                    if (nested > index && nested < close) {
+                        index = nested;
+                        hasArgument = true;
+                        continue;
+                    }
+                }
+                if (text == ",") {
+                    ++count;
+                    continue;
+                }
+                hasArgument = true;
+            }
+            return hasArgument ? count : 0;
+        }
+
+        std::vector<const AnalysisReferenceTarget *> CompilerTargetsAt(
+            const Document &document, const DocumentSourceIndex &sourceIndex, const std::size_t tokenIndex) const {
+            std::vector<const AnalysisReferenceTarget *> result;
+            if (tokenIndex >= sourceIndex.tokens.size()) return result;
+            const auto current = documentAnalysisCurrent_.find(DocumentPathKey(document));
+            if (current != documentAnalysisCurrent_.end() && !current->second) return result;
+
+            const auto &token = sourceIndex.tokens[tokenIndex];
+            const auto position = PositionAt(sourceIndex, token.start);
+            const auto column = static_cast<int>(token.start - sourceIndex.lineStarts[position.line] + 1);
+            const auto found = compilerReferences_.find(DocumentPathKey(document));
+            if (found == compilerReferences_.end()) return result;
+
+            const AnalysisStatementReferences *innermost = nullptr;
+            for (const auto &reference : found->second) {
+                const bool startsBefore = reference.row < static_cast<int>(position.line + 1) ||
+                    (reference.row == static_cast<int>(position.line + 1) && reference.column <= column);
+                const bool endsAfter = reference.endRow > static_cast<int>(position.line + 1) ||
+                    (reference.endRow == static_cast<int>(position.line + 1) && reference.endColumn > column);
+                if (!startsBefore || !endsAfter) continue;
+                const bool endsEarlier = innermost &&
+                    std::tie(reference.endRow, reference.endColumn) <
+                    std::tie(innermost->endRow, innermost->endColumn);
+                const bool sameEndStartsLater = innermost &&
+                    std::tie(reference.endRow, reference.endColumn) ==
+                    std::tie(innermost->endRow, innermost->endColumn) &&
+                    std::tie(reference.row, reference.column) > std::tie(innermost->row, innermost->column);
+                if (!innermost || endsEarlier || sameEndStartsLater)
+                    innermost = &reference;
+            }
+            if (!innermost) return result;
+
+            const auto argumentCount = CallArgumentCount(sourceIndex, tokenIndex);
+            for (const auto &target : innermost->targets) {
+                if (target.name != token.text) continue;
+                if (argumentCount && IsCallable(target.kind) &&
+                    (*argumentCount < static_cast<std::size_t>(std::max(0, target.requiredParams)) ||
+                     *argumentCount > static_cast<std::size_t>(std::max(0, target.paramCount))))
+                    continue;
+                result.push_back(&target);
+            }
+            return result;
+        }
+
+        std::vector<const Symbol *> CompilerTargetSymbols(const AnalysisReferenceTarget &target) const {
+            const auto &targetPathKey = target.path.empty()
+                                            ? std::string{}
+                                            : target.pathKey.empty() ? PathKey(target.path) : target.pathKey;
+            const auto matchesKind = [&](const Symbol &symbol) {
+                if (target.kind == "variable")
+                    return symbol.kind == "global" || symbol.kind == "variable";
+                return symbol.kind == target.kind;
+            };
+            std::vector<const Symbol *> broadMatches;
+            std::vector<const Symbol *> locationMatches;
+            for (const auto &symbol : symbols_) {
+                if (symbol.name != target.name || !matchesKind(symbol)) continue;
+                if (!target.owner.empty() && !symbol.owner.empty() &&
+                    Lower(symbol.owner) != Lower(target.owner) && !OwnerMatchesClass(symbol.owner, target.owner) &&
+                    !OwnerMatchesClass(target.owner, symbol.owner))
+                    continue;
+                if (IsCallable(target.kind) &&
+                    target.paramCount != static_cast<int>(symbol.parameters.size()))
+                    continue;
+                if (!target.detail.empty() && !symbol.detail.empty() && !symbol.sourceIndexed &&
+                    target.path.empty() && Lower(target.detail) != Lower(symbol.detail))
+                    continue;
+                broadMatches.push_back(&symbol);
+                if (target.path.empty() || target.row <= 0 || symbol.path.empty() || symbol.row <= 0) continue;
+                if (targetPathKey == symbol.pathKey && target.row == symbol.row)
+                    locationMatches.push_back(&symbol);
+            }
+            return locationMatches.empty() ? broadMatches : locationMatches;
+        }
+
+        std::optional<DeclarationLocation> FindDeclarationToken(const std::string &path, const std::string &name,
+                                                                const int row, const int column) const {
+            const auto sourceIndex = SourceIndexForPath(path);
+            if (!sourceIndex || name.empty()) return std::nullopt;
+            const auto line = static_cast<std::size_t>(std::max(0, row - 1));
+            if (line >= sourceIndex->lineStarts.size()) return std::nullopt;
+            const auto anchor = sourceIndex->lineStarts[line] +
+                                static_cast<std::size_t>(std::max(0, column - 1));
+            std::set<std::string> names{name, "get_" + name, "set_" + name};
+            for (const auto &token : sourceIndex->tokens) {
+                if (token.start < anchor || token.tokenClass != asTC_IDENTIFIER || !names.contains(token.text))
+                    continue;
+                const auto position = PositionAt(*sourceIndex, token.start);
+                if (position.line > line + 12) break;
+                return DeclarationLocation{path, token.start, token.end};
+            }
+            return std::nullopt;
+        }
+
+        static std::string TrimWhitespace(std::string value) {
+            return angelscript_lsp::string_utils::Trim(value);
+        }
+
+        static std::string ExtractDocBlock(const std::string &comment) {
+            const auto opening = comment.find("/**") != std::string::npos
+                                    ? comment.find("/**")
+                                    : comment.find("/*!");
+            if (opening == std::string::npos) return {};
+            const auto closing = comment.find("*/", opening + 3);
+            if (closing == std::string::npos) return {};
+            std::istringstream lines(comment.substr(opening + 3, closing - opening - 3));
+            std::string line;
+            std::string result;
+            while (std::getline(lines, line)) {
+                line = TrimWhitespace(std::move(line));
+                if (!line.empty() && line.front() == '*') {
+                    line.erase(line.begin());
+                    line = TrimWhitespace(std::move(line));
+                }
+                if (!result.empty()) result += '\n';
+                result += line;
+            }
+            return TrimWhitespace(std::move(result));
+        }
+
+        static std::string DocumentationBefore(const DocumentSourceIndex &sourceIndex,
+                                               const std::size_t declarationOffset) {
+            const auto &source = sourceIndex.sourceText;
+            if (sourceIndex.lineStarts.empty()) return {};
+            auto line = PositionAt(sourceIndex, declarationOffset).line;
+            if (line == 0) return {};
+            --line;
+            std::vector<std::string> documentation;
+            while (line < sourceIndex.lineStarts.size()) {
+                const auto text = TrimWhitespace(angelscript_lsp::source_index::LineText(sourceIndex, line));
+                if (text.empty()) break;
+                if (text.rfind("///", 0) == 0 || text.rfind("//!", 0) == 0) {
+                    documentation.push_back(TrimWhitespace(text.substr(3)));
+                    if (line == 0) break;
+                    --line;
+                    continue;
+                }
+
+                std::size_t blockStart = line;
+                bool foundDocBlock = text.rfind("/**", 0) == 0 || text.rfind("/*!", 0) == 0;
+                if (!foundDocBlock && text.find("*/") != std::string::npos) {
+                    while (blockStart > 0) {
+                        --blockStart;
+                        const auto candidate = TrimWhitespace(
+                            angelscript_lsp::source_index::LineText(sourceIndex, blockStart));
+                        if (candidate.rfind("/**", 0) == 0 || candidate.rfind("/*!", 0) == 0) {
+                            foundDocBlock = true;
+                            break;
+                        }
+                        if (candidate.empty() || candidate.front() != '*') break;
+                    }
+                }
+                if (!foundDocBlock) break;
+
+                const auto blockOffset = angelscript_lsp::source_index::LineStart(sourceIndex, blockStart);
+                const auto blockEnd = angelscript_lsp::source_index::LineEnd(
+                    sourceIndex, angelscript_lsp::source_index::LineStart(sourceIndex, line));
+                const auto block = ExtractDocBlock(source.substr(blockOffset, blockEnd - blockOffset));
+                if (!block.empty()) documentation.push_back(block);
+                if (blockStart == 0) break;
+                line = blockStart - 1;
+            }
+
+            std::ranges::reverse(documentation);
+            std::string result;
+            for (const auto &comment : documentation) {
+                if (!result.empty()) result += '\n';
+                result += comment;
+            }
+            return TrimWhitespace(std::move(result));
+        }
+
+        std::string SymbolDocumentation(const Symbol &symbol) const {
+            if (!symbol.path.empty() && symbol.row > 0) {
+                const auto declaration = FindDeclarationToken(symbol.path, symbol.name, symbol.row, symbol.column);
+                if (declaration) {
+                    const auto sourceIndex = SourceIndexForPath(declaration->path);
+                    if (sourceIndex) {
+                        const auto documentation = DocumentationBefore(*sourceIndex, declaration->start);
+                        if (!documentation.empty()) return documentation;
+                    }
+                }
+            }
+            if (!symbol.nativeApi) return {};
+
+            const auto &paths = NativeApiSourcePaths();
+            const std::set<std::string> declarationNames{symbol.name, "get_" + symbol.name, "set_" + symbol.name};
+            for (const auto &path : paths) {
+                const auto sourceIndex = SourceIndexForPath(path);
+                if (!sourceIndex) continue;
+                const auto &tokens = sourceIndex->tokens;
+                for (std::size_t index = 0; index + 1 < tokens.size(); ++index) {
+                    if (tokens[index].tokenClass != asTC_IDENTIFIER || !declarationNames.contains(tokens[index].text) ||
+                        tokens[index + 1].text != "(")
+                        continue;
+                    const auto open = index + 1;
+                    if (open >= sourceIndex->matchingDelimiters.size()) continue;
+                    const auto close = sourceIndex->matchingDelimiters[open];
+                    if (close >= tokens.size()) continue;
+                    auto after = close + 1;
+                    while (after < tokens.size() &&
+                           (tokens[after].text == "const" || tokens[after].text == "override" ||
+                            tokens[after].text == "final" || tokens[after].text == "property"))
+                        ++after;
+                    if (after >= tokens.size() || (tokens[after].text != ";" && tokens[after].text != "{")) continue;
+                    if (!symbol.owner.empty()) {
+                        const auto declarationOwner = EnclosingClassAt(*sourceIndex, tokens[index].start);
+                        if (!declarationOwner.empty() && !OwnerMatchesClass(symbol.owner, declarationOwner)) continue;
+                    }
+                    if (IsCallable(symbol.kind) && !symbol.parameters.empty()) {
+                        std::size_t parameterCount = 0;
+                        for (auto parameter = open + 1; parameter < close; ++parameter) {
+                            if (tokens[parameter].text == "(" || tokens[parameter].text == "[" ||
+                                tokens[parameter].text == "<") {
+                                const auto nested = sourceIndex->matchingDelimiters[parameter];
+                                if (nested < close) parameter = nested;
+                            } else if (tokens[parameter].text == ",")
+                                ++parameterCount;
+                        }
+                        if (open + 1 < close) ++parameterCount;
+                        if (parameterCount != symbol.parameters.size()) continue;
+                    }
+                    return DocumentationBefore(*sourceIndex, tokens[index].start);
+                }
+            }
+            return {};
+        }
+
+        const std::vector<std::string> &NativeApiSourcePaths() const {
+            if (nativeApiSourcePathsCache_) return *nativeApiSourcePathsCache_;
+            nativeApiSourcePathsCache_.emplace();
+            const auto &directories = apiDirectories_.empty() ? defaultApiDirectories_ : apiDirectories_;
+            for (const auto &configuredDirectory : directories) {
+                fs::path directory(configuredDirectory);
+                if (directory.is_relative()) directory = fs::path(root_) / directory;
+                std::error_code error;
+                if (fs::is_regular_file(directory, error)) {
+                    const auto extension = directory.extension().string();
+                    if (extension == ".predefined" || extension == ".asapi" || extension == ".asconfig" ||
+                        extension == ".as" || extension == ".asc")
+                        nativeApiSourcePathsCache_->push_back(directory.lexically_normal().string());
+                    continue;
+                }
+                error.clear();
+                if (!fs::is_directory(directory, error)) continue;
+                fs::recursive_directory_iterator current(directory, fs::directory_options::skip_permission_denied,
+                                                         error);
+                const fs::recursive_directory_iterator end;
+                while (current != end) {
+                    if (error) {
+                        error.clear();
+                        current.increment(error);
+                        continue;
+                    }
+                    if (current->is_regular_file(error)) {
+                        const auto extension = current->path().extension().string();
+                        if (extension == ".predefined" || extension == ".asapi" || extension == ".asconfig" ||
+                            extension == ".as" || extension == ".asc")
+                            nativeApiSourcePathsCache_->push_back(current->path().lexically_normal().string());
+                    }
+                    current.increment(error);
+                }
+            }
+            std::ranges::sort(*nativeApiSourcePathsCache_);
+            std::set<std::string> seenPaths;
+            std::erase_if(*nativeApiSourcePathsCache_, [&](const std::string &path) {
+                return !seenPaths.insert(PathKey(path)).second;
+            });
+            return *nativeApiSourcePathsCache_;
+        }
+
+        bool IsCompletionPositionMasked(const DocumentSourceIndex &sourceIndex,
+                                        const std::size_t offset) const {
+            const auto &source = sourceIndex.sourceText;
+            std::size_t current = 0;
+            while (current < source.size() && current <= offset) {
+                if (std::isspace(static_cast<unsigned char>(source[current]))) {
+                    ++current;
+                    continue;
+                }
+                asUINT tokenLength = 0;
+                const auto tokenClass = lexerEngine_.engine->ParseToken(source.data() + current,
+                                                                        source.size() - current, &tokenLength);
+                if (!tokenLength) return false;
+                const auto end = std::min(current + static_cast<std::size_t>(tokenLength), source.size());
+                const bool lineComment = tokenClass == asTC_COMMENT && current + 1 < source.size() &&
+                                         source[current] == '/' && source[current + 1] == '/';
+                if (tokenClass == asTC_COMMENT && offset >= current &&
+                    (offset < end || (lineComment && offset == end)))
+                    return true;
+                if (tokenClass == asTC_VALUE && (source[current] == '\'' || source[current] == '"') &&
+                    offset >= current && offset < end)
+                    return true;
+                if (current >= offset || end <= current) break;
+                current = end;
+            }
+            return false;
+        }
+
+        static std::string EscapeSnippetPlaceholder(std::string value) {
+            std::string escaped;
+            escaped.reserve(value.size());
+            for (const auto character : value) {
+                if (character == '$' || character == '}' || character == '\\') escaped += '\\';
+                escaped += character;
+            }
+            return escaped;
+        }
+
+        std::vector<std::string> CompletionParameterNames(const Symbol &symbol) const {
+            std::vector<std::string> names;
+            if (!symbol.parameters.empty()) {
+                names.reserve(symbol.parameters.size());
+                for (std::size_t index = 0; index < symbol.parameters.size(); ++index)
+                    names.push_back(symbol.parameters[index].name.empty()
+                                        ? "arg" + std::to_string(index + 1)
+                                        : symbol.parameters[index].name);
+                return names;
+            }
+
+            const auto tokens = Tokenize(*lexerEngine_.engine, symbol.detail);
+            const auto open = std::ranges::find(tokens, std::string("("), &Token::text);
+            if (open == tokens.end()) return names;
+            const auto openIndex = static_cast<std::size_t>(open - tokens.begin());
+            std::size_t segmentStart = openIndex + 1;
+            int nesting = 1;
+            int angleNesting = 0;
+            const auto addSegment = [&](const std::size_t end) {
+                if (end <= segmentStart) return;
+                std::string name;
+                for (auto index = end; index > segmentStart;) {
+                    --index;
+                    if (tokens[index].tokenClass != asTC_IDENTIFIER || tokens[index].text == "in" ||
+                        tokens[index].text == "out" || tokens[index].text == "inout")
+                        continue;
+                    name = tokens[index].text;
+                    break;
+                }
+                names.push_back(name.empty() ? "arg" + std::to_string(names.size() + 1) : name);
+            };
+            for (std::size_t index = segmentStart; index < tokens.size(); ++index) {
+                if (tokens[index].text == "<") ++angleNesting;
+                else if (tokens[index].text == ">" && angleNesting > 0) --angleNesting;
+                else if (tokens[index].text == "(") ++nesting;
+                else if (tokens[index].text == ")") {
+                    if (--nesting == 0) {
+                        addSegment(index);
+                        break;
+                    }
+                } else if (tokens[index].text == "," && nesting == 1 && angleNesting == 0) {
+                    addSegment(index);
+                    segmentStart = index + 1;
+                }
+            }
+            return names;
+        }
+
+        std::optional<DeclarationLocation> CompilerTargetDeclaration(
+            const AnalysisReferenceTarget &target) const {
+            std::vector<std::tuple<std::string, int, int>> anchors;
+            std::set<std::tuple<std::string, int, int>> seen;
+            if (!target.path.empty() && target.row > 0) {
+                anchors.emplace_back(target.path, target.row, target.column);
+                seen.emplace(target.pathKey.empty() ? PathKey(target.path) : target.pathKey,
+                             target.row, target.column);
+            }
+            for (const auto *symbol : CompilerTargetSymbols(target)) {
+                if (symbol->path.empty() || symbol->row <= 0) continue;
+                if (!seen.emplace(symbol->pathKey, symbol->row, symbol->column).second) continue;
+                anchors.emplace_back(symbol->path, symbol->row, symbol->column);
+            }
+            for (const auto &[path, row, column] : anchors)
+                if (const auto declaration = FindDeclarationToken(path, target.name, row, column))
+                    return declaration;
+            return std::nullopt;
+        }
+
         SymbolQuery QueryAt(const Document &document, const DocumentSourceIndex &sourceIndex,
                             const std::size_t tokenIndex, const std::size_t contextOffset,
                             const bool resolveCandidates = true,
-                            const bool useIndexedDelimiters = true) const {
+                            const bool useIndexedDelimiters = true,
+                            const bool useCompilerTargets = true) const {
             SymbolQuery query;
             if (tokenIndex >= sourceIndex.tokens.size()) return query;
             query.token = &sourceIndex.tokens[tokenIndex];
@@ -2117,6 +2297,8 @@ namespace {
                                : ReceiverAt(document, sourceIndex.tokens, tokenIndex, sourceIndex.declarations);
             query.enclosingClass = EnclosingClassAt(sourceIndex, contextOffset);
             if (!resolveCandidates) return query;
+            if (useCompilerTargets)
+                query.compilerTargets = CompilerTargetsAt(document, sourceIndex, tokenIndex);
             query.ambiguousContext = query.access.qualified
                                          ? (!query.access.namespaceAccess &&
                                             ClassResolutionAmbiguous(query.access.owner))
@@ -2125,6 +2307,14 @@ namespace {
             query.candidates = query.access.qualified
                                    ? QualifiedSymbols(query.token->text, query.access, document.path)
                                    : FindSymbols(query.token->text, document.path, query.enclosingClass, false);
+            if (!query.compilerTargets.empty()) {
+                std::vector<const Symbol *> compilerCandidates;
+                for (const auto *target : query.compilerTargets)
+                    for (const auto *symbol : CompilerTargetSymbols(*target))
+                        if (std::ranges::find(compilerCandidates, symbol) == compilerCandidates.end())
+                            compilerCandidates.push_back(symbol);
+                if (!compilerCandidates.empty()) query.candidates = std::move(compilerCandidates);
+            }
             query.allCandidatesCurrent = std::ranges::all_of(query.candidates, [&](const Symbol *candidate) {
                 return SymbolIsCurrent(*candidate);
             });
@@ -2132,40 +2322,31 @@ namespace {
         }
 
         std::string InlayHints(const jsonxx::Object &params) const {
-            if (!params.has<jsonxx::Object>("textDocument") || !params.has<jsonxx::Object>("range")) return "[]";
-            const auto uri = StringField(params.get<jsonxx::Object>("textDocument"), "uri");
-            const auto document = documents_.find(uri);
-            if (document == documents_.end() || !document->second.analysisCurrent) return "[]";
-            const auto range = params.get<jsonxx::Object>("range");
-            if (!range.has<jsonxx::Object>("start") || !range.has<jsonxx::Object>("end")) return "[]";
-            const auto rangeStart = ReadPosition(range.get<jsonxx::Object>("start"));
-            const auto rangeEnd = ReadPosition(range.get<jsonxx::Object>("end"));
-            const auto before = [](const Position &left, const Position &right) {
-                return left.line < right.line || (left.line == right.line && left.character < right.character);
-            };
-            const auto inRange = [&](const Position &position) {
-                return !before(position, rangeStart) && before(position, rangeEnd);
-            };
+            if (!params.has<jsonxx::Object>("range")) return "[]";
+            const auto *document = FindDocument(params);
+            if (!document || !IsDocumentAnalysisCurrent(*document)) return "[]";
+            const auto range = ReadRange(params.get<jsonxx::Object>("range"));
+            if (!range) return "[]";
+            const auto rangeStart = range->first;
+            const auto rangeEnd = range->second;
 
-            const auto &sourceIndex = SourceIndex(document->second);
+            const auto &sourceIndex = SourceIndex(*document);
             const auto &tokens = sourceIndex.tokens;
             const auto &declarations = sourceIndex.declarations;
-            const auto normalizedPath = Lower(fs::path(document->second.path).lexically_normal().string());
-            std::string result = "[";
-            bool first = true;
+            const auto &normalizedPath = DocumentPathKey(*document);
+            analysis_json::JsonArrayBuilder result;
             for (const auto &declaration: declarations) {
                 if (declaration.type != "auto" || declaration.functionName.empty() || declaration.functionRow <= 0)
                     continue;
                 const auto position = PositionAt(sourceIndex, declaration.start + declaration.name.size());
-                if (!inRange(position)) continue;
+                if (!PositionInHalfOpenRange(position, rangeStart, rangeEnd)) continue;
 
                 const Symbol *function = nullptr;
                 bool ambiguousFunction = false;
                 for (const auto *symbol: SymbolCandidates(declaration.functionName)) {
                     if (symbol->sourceIndexed || (symbol->kind != "function" && symbol->kind != "method") ||
                         symbol->row != declaration.functionRow || symbol->path.empty() ||
-                        Lower(fs::path(symbol->path).lexically_normal().string()) !=
-                        normalizedPath)
+                        symbol->pathKey != normalizedPath)
                         continue;
                     if (function) {
                         ambiguousFunction = true;
@@ -2175,265 +2356,157 @@ namespace {
                 }
                 if (!function || ambiguousFunction) continue;
 
-                std::string inferredType;
-                bool ambiguousType = false;
+                TypeConsensus typeConsensus;
                 for (const auto &local: function->locals) {
-                    if (local.first != declaration.name || local.second.empty()) continue;
-                    if (!inferredType.empty() && inferredType != local.second) ambiguousType = true;
-                    inferredType = local.second;
+                    if (local.first != declaration.name) continue;
+                    typeConsensus.Add(local.second);
                 }
-                if (inferredType.empty() || ambiguousType) continue;
+                if (typeConsensus.type.empty() || typeConsensus.ambiguous) continue;
 
-                if (!first) result += ',';
-                first = false;
-                result += "{\"position\":{\"line\":" + std::to_string(position.line) +
-                        ",\"character\":" + std::to_string(position.character) + "},\"label\":" +
-                        JsonQuote(": " + inferredType) + ",\"kind\":1}";
+                result.Raw(analysis_json::JsonObjectBuilder()
+                    .Raw("position", PositionJson(position))
+                    .String("label", ": " + typeConsensus.type)
+                    .Number("kind", 1)
+                    .Finish());
             }
             std::set<std::tuple<std::size_t, std::size_t, std::string> > emittedConversions;
-            for (const auto &conversion: conversionHints_) {
-                if (conversion.offset >= document->second.text.size() || conversion.targetType.empty() ||
-                    conversion.path.empty() ||
-                    Lower(fs::path(conversion.path).lexically_normal().string()) != normalizedPath)
+            const auto conversions = conversionHintsByPath_.find(normalizedPath);
+            if (conversions == conversionHintsByPath_.end()) return result.Finish();
+            for (const auto &conversion: conversions->second) {
+                if (conversion.offset >= document->text.size() || conversion.targetType.empty())
                     continue;
                 const auto position = PositionAt(sourceIndex, conversion.offset);
-                if (!inRange(position) ||
+                if (!PositionInHalfOpenRange(position, rangeStart, rangeEnd) ||
                     !emittedConversions.emplace(position.line, position.character, conversion.targetType).second)
                     continue;
-                if (!first) result += ',';
-                first = false;
-                result += "{\"position\":{\"line\":" + std::to_string(position.line) +
-                        ",\"character\":" + std::to_string(position.character) + "},\"label\":" +
-                        JsonQuote("(" + conversion.targetType + ")") + ",\"kind\":1,\"paddingRight\":true}";
+                result.Raw(analysis_json::JsonObjectBuilder()
+                    .Raw("position", PositionJson(position))
+                    .String("label", "(" + conversion.targetType + ")")
+                    .Number("kind", 1)
+                    .Boolean("paddingRight", true)
+                    .Finish());
             }
-            return result + ']';
+            return result.Finish();
+        }
+
+        std::vector<int> SemanticTokenData(const jsonxx::Object &params) const {
+            const auto *document = FindDocument(params);
+            if (!document) return {};
+
+            const auto &sourceIndex = SourceIndex(*document);
+            const auto documentPathKey = DocumentPathKey(*document);
+            const auto requestedRange = params.has<jsonxx::Object>("range")
+                                            ? ReadRange(params.get<jsonxx::Object>("range"))
+                                            : std::nullopt;
+            const auto toCandidates = [](const std::vector<const Symbol *> &symbols) {
+                std::vector<angelscript_lsp::features::semantic_tokens::Candidate> candidates;
+                candidates.reserve(symbols.size());
+                for (const auto *symbol : symbols)
+                    candidates.push_back({symbol, symbol->sourceIndexed, symbol->path, symbol->pathKey});
+                return candidates;
+            };
+            angelscript_lsp::features::semantic_tokens::Resolver resolver;
+            resolver.receiverAt = [this, document, &sourceIndex](const std::size_t tokenIndex) {
+                const auto access = ReceiverAt(*document, sourceIndex.tokens, tokenIndex, sourceIndex.declarations,
+                                               sourceIndex.matchingDelimiters);
+                return angelscript_lsp::features::semantic_tokens::Access{
+                    access.qualified, access.namespaceAccess, access.owner
+                };
+            };
+            resolver.qualifiedSymbols = [this, toCandidates](
+                const std::string &name, const angelscript_lsp::features::semantic_tokens::Access &access,
+                const std::string &currentPath) {
+                AccessContext context;
+                context.qualified = access.qualified;
+                context.namespaceAccess = access.namespaceAccess;
+                context.owner = access.owner;
+                return toCandidates(QualifiedSymbols(name, context, currentPath));
+            };
+            resolver.findSymbols = [this, toCandidates](const std::string &name,
+                                                                  const std::string &currentPath,
+                                                                  const std::string &enclosingClass) {
+                return toCandidates(FindSymbols(name, currentPath, enclosingClass, false));
+            };
+            resolver.resolveClassSymbol = [this](const std::string &name, const std::string &currentPath) {
+                const auto *symbol = ResolveClassSymbol(name, currentPath);
+                return symbol ? angelscript_lsp::features::semantic_tokens::Candidate{
+                                    symbol, symbol->sourceIndexed, symbol->path, symbol->pathKey
+                                }
+                              : angelscript_lsp::features::semantic_tokens::Candidate{};
+            };
+            resolver.enclosingClassAt = [this, &sourceIndex](const std::size_t offset) {
+                return EnclosingClassAt(sourceIndex, offset);
+            };
+            resolver.isNamespace = [this](const std::string &name) { return symbolNamespaces_.contains(name); };
+            return angelscript_lsp::features::semantic_tokens::Compute(
+                sourceIndex, document->path, documentPathKey, requestedRange, resolver);
         }
 
         std::string SemanticTokens(const jsonxx::Object &params) const {
-            if (!params.has<jsonxx::Object>("textDocument")) return "{\"data\":[]}";
-            const auto uri = StringField(params.get<jsonxx::Object>("textDocument"), "uri");
-            const auto document = documents_.find(uri);
-            if (document == documents_.end()) return "{\"data\":[]}";
+            return angelscript_lsp::features::semantic_tokens::RangeResponse(SemanticTokenData(params));
+        }
 
-            static const std::set<std::string> contextualKeywords = {
-                "private", "protected", "shared", "external", "final", "abstract", "override", "explicit",
-                "property", "in", "out", "inout", "get", "set", "namespace", "using", "mixin"
-            };
-            const auto &sourceIndex = SourceIndex(document->second);
-            const auto &tokens = sourceIndex.tokens;
-            const auto &declarations = sourceIndex.declarations;
-            struct SemanticToken {
-                std::size_t line;
-                std::size_t character;
-                std::size_t length;
-                int type;
-                int modifiers;
-            };
-            std::vector<SemanticToken> result;
-            std::set<std::string> namespaces;
-            for (const auto &symbol: symbols_) {
-                if (symbol.kind != "class" && symbol.kind != "interface" && symbol.kind != "struct" &&
-                    symbol.kind != "enum" && symbol.kind != "funcdef" && symbol.kind != "function" &&
-                    symbol.kind != "global")
-                    continue;
-                auto end = symbol.owner.find("::");
-                while (end != std::string::npos) {
-                    namespaces.insert(symbol.owner.substr(0, end));
-                    end = symbol.owner.find("::", end + 2);
-                }
-                if (!symbol.owner.empty()) namespaces.insert(symbol.owner);
-            }
-            const auto samePath = [&](const Symbol &symbol) {
-                return symbol.path.empty() ||
-                       Lower(fs::path(symbol.path).lexically_normal().string()) ==
-                       Lower(fs::path(document->second.path).lexically_normal().string());
-            };
-            std::map<std::size_t, const angelscript_lsp::source_structure::Node *> syntaxDeclarations;
-            std::vector<const angelscript_lsp::source_structure::Node *> localDeclarations;
-            for (const auto *function : angelscript_lsp::source_structure::NodesOfKind(
-                     sourceIndex.structure, angelscript_lsp::source_structure::NodeKind::Function))
-                if (function->hasName) syntaxDeclarations.emplace(function->nameStart, function);
-            for (const auto *variable : angelscript_lsp::source_structure::LocalDeclarations(sourceIndex.structure))
-                if (variable->hasName) {
-                    syntaxDeclarations.emplace(variable->nameStart, variable);
-                    if (variable->hasScopeRange) localDeclarations.push_back(variable);
-                }
-            for (const auto *variable : angelscript_lsp::source_structure::VariableDeclarations(sourceIndex.structure))
-                if (variable->hasName) syntaxDeclarations.emplace(variable->nameStart, variable);
-            std::set<std::size_t> syntaxCalls;
-            for (const auto *call : angelscript_lsp::source_structure::NodesOfKind(
-                     sourceIndex.structure, angelscript_lsp::source_structure::NodeKind::Call))
-                if (call->hasName) syntaxCalls.insert(call->nameStart);
-            const auto tokenTypeForKind = [](const std::string &kind) {
-                if (kind == "class") return 9;
-                if (kind == "interface") return 10;
-                if (kind == "struct") return 11;
-                if (kind == "enum") return 12;
-                if (kind == "enumValue") return 13;
-                if (kind == "parameter") return 14;
-                if (kind == "function") return 2;
-                if (kind == "method") return 15;
-                if (kind == "property") return 4;
-                if (kind == "global" || kind == "variable") return 3;
-                if (kind == "typedef" || kind == "funcdef") return 1;
-                return -1;
-            };
-            bool namespaceDeclaration = false;
-            for (std::size_t tokenIndex = 0; tokenIndex < tokens.size(); ++tokenIndex) {
-                const auto &token = tokens[tokenIndex];
-                if (token.text == ";" || token.text == "{" || token.text == "}") namespaceDeclaration = false;
-                const bool keyword = token.tokenClass == asTC_KEYWORD || contextualKeywords.contains(token.text);
-                if (!keyword && token.tokenClass != asTC_IDENTIFIER) continue;
-                int type = -1;
-                const Symbol *selected = nullptr;
-                bool qualifiedAccess = false;
-                if (keyword) {
-                    type = 0;
-                    if (token.text == "namespace") namespaceDeclaration = true;
-                } else if (namespaceDeclaration)
-                    type = 16;
-                else {
-                    const auto previous = tokenIndex > 0 ? tokens[tokenIndex - 1].text : std::string{};
-                    const auto next = tokenIndex + 1 < tokens.size() ? tokens[tokenIndex + 1].text : std::string{};
-                    const auto access = ReceiverAt(document->second, tokens, tokenIndex, declarations,
-                                                   sourceIndex.matchingDelimiters);
-                    qualifiedAccess = access.qualified;
-                    const auto qualifiedName = access.namespaceAccess && !access.owner.empty()
-                                                   ? access.owner + "::" + token.text
-                                                   : token.text;
-                    if (next == "::" && namespaces.contains(qualifiedName))
-                        type = 16;
-                    else if (access.qualified) {
-                        const auto matches = QualifiedSymbols(token.text, access, document->second.path);
-                        if (!matches.empty()) selected = matches.front();
-                        if (selected) type = tokenTypeForKind(selected->kind);
-                    } else {
-                        if (previous == "class" || previous == "interface" || previous == "struct" ||
-                            previous == "enum" || previous == "funcdef") {
-                            type = tokenTypeForKind(previous);
-                        }
-                        auto matches = FindSymbols(token.text, document->second.path,
-                                                   EnclosingClassAt(sourceIndex, token.start), false);
-                        const auto tokenPosition = PositionAt(sourceIndex, token.start);
-                        const auto lineStart = sourceIndex.lineStarts[tokenPosition.line];
-                        const auto exactDeclaration = std::ranges::find_if(matches, [&](const Symbol *candidate) {
-                            return candidate->sourceIndexed && samePath(*candidate) &&
-                                   candidate->row == static_cast<int>(tokenPosition.line + 1) &&
-                                   candidate->column == static_cast<int>(token.start - lineStart + 1);
-                        });
-                        if (type < 0 && exactDeclaration != matches.end())
-                            selected = *exactDeclaration;
-                        if (type < 0) {
-                            selected = ResolveClassSymbol(token.text, document->second.path);
-                        }
-                        if (type < 0 && !selected) {
-                            const auto reflectedType = std::ranges::find_if(matches, [](const Symbol *candidate) {
-                                return candidate->kind == "class" || candidate->kind == "interface" ||
-                                       candidate->kind == "struct" || candidate->kind == "enum" ||
-                                       candidate->kind == "typedef" || candidate->kind == "funcdef";
-                            });
-                            if (reflectedType != matches.end()) selected = *reflectedType;
-                        }
-                        if (type < 0 && !selected && next == "(") {
-                            const auto function = std::ranges::find_if(matches, [](const Symbol *candidate) {
-                                return candidate->kind == "function" || candidate->kind == "method";
-                            });
-                            if (function != matches.end()) selected = *function;
-                        }
-                        if (type < 0 && !selected && !matches.empty()) selected = matches.front();
-                        if (const auto declaration = syntaxDeclarations.find(token.start);
-                            declaration != syntaxDeclarations.end()) {
-                            const auto *node = declaration->second;
-                            if (node->kind == angelscript_lsp::source_structure::NodeKind::Function) {
-                                type = selected && selected->kind == "method" ? 15 : 2;
-                            } else if (node->kind == angelscript_lsp::source_structure::NodeKind::Variable &&
-                                       !node->ownerFunction.empty()) {
-                                const auto *function = angelscript_lsp::source_structure::FindFunction(
-                                    sourceIndex.structure, node->ownerFunctionStart, node->ownerFunction);
-                                const bool parameter = function && function->hasBodyRange &&
-                                                       node->nameStart < function->bodyRange.start;
-                                type = parameter ? 14 : 3;
-                                selected = nullptr;
-                            } else if (node->kind == angelscript_lsp::source_structure::NodeKind::Variable && type < 0)
-                                type = 3;
-                        }
-                        if (type < 0 && selected) type = tokenTypeForKind(selected->kind);
-                        if (type < 0 && syntaxCalls.contains(token.start)) type = 2;
-                        if (type < 0 && next == "(" && token.text != "if" && token.text != "for" &&
-                            token.text != "while" && token.text != "switch" && token.text != "catch")
-                            type = 2;
-                    }
-                }
-                if (!qualifiedAccess) {
-                    const angelscript_lsp::source_structure::Node *visibleLocal = nullptr;
-                    for (const auto *local : localDeclarations) {
-                        if (local->name != token.text || local->nameStart >= token.start ||
-                            token.start < local->scopeRange.start || token.start >= local->scopeRange.end)
-                            continue;
-                        if (!visibleLocal || local->nameStart > visibleLocal->nameStart) visibleLocal = local;
-                    }
-                    if (visibleLocal) {
-                        const auto *function = angelscript_lsp::source_structure::FindFunction(
-                            sourceIndex.structure, visibleLocal->ownerFunctionStart, visibleLocal->ownerFunction);
-                        const bool parameter = function && function->hasBodyRange &&
-                                               visibleLocal->nameStart < function->bodyRange.start;
-                        type = parameter ? 14 : 3;
-                        selected = nullptr;
-                    }
-                }
-                if (type < 0) continue;
-                const auto position = PositionAt(document->second.text, token.start);
-                result.push_back({
-                    position.line, position.character,
-                    Utf16Length(document->second.text, token.start, token.end), type,
-                    selected && selected->nativeApi && selected->kind != "namespace" ? 1 : 0
-                });
-            }
+        std::string SemanticTokensFull(const jsonxx::Object &params) const {
+            return semanticTokenStore_.Full(SemanticTokenData(params));
+        }
 
-            std::ranges::sort(result, [](const SemanticToken &left, const SemanticToken &right) {
-                return std::tie(left.line, left.character) < std::tie(right.line, right.character);
-            });
-            std::ostringstream data;
-            data << "{\"data\":[";
-            std::size_t previousLine = 0;
-            std::size_t previousCharacter = 0;
-            for (std::size_t index = 0; index < result.size(); ++index) {
-                if (index) data << ',';
-                const auto &token = result[index];
-                const auto lineDelta = token.line - previousLine;
-                const auto characterDelta = lineDelta == 0 ? token.character - previousCharacter : token.character;
-                data << lineDelta << ',' << characterDelta << ',' << token.length << ',' << token.type << ',' << token.
-                        modifiers;
-                previousLine = token.line;
-                previousCharacter = token.character;
-            }
-            data << "]}";
-            return data.str();
+        std::string SemanticTokensDelta(const jsonxx::Object &params) const {
+            return semanticTokenStore_.Delta(StringField(params, "previousResultId"), SemanticTokenData(params));
         }
 
         void HandleRequest(const std::string &id, const std::string &method, const jsonxx::Object &params) {
-            if (method == "textDocument/completion") SendResponse(id, Completion(params));
-            else if (method == "textDocument/hover") SendResponse(id, Hover(params));
-            else if (method == "textDocument/definition") SendResponse(id, Definition(params));
-            else if (method == "textDocument/references") SendResponse(id, References(params));
-            else if (method == "textDocument/rename") SendResponse(id, Rename(params));
-            else if (method == "textDocument/documentHighlight") SendResponse(id, DocumentHighlights(params));
-            else if (method == "textDocument/signatureHelp") SendResponse(id, SignatureHelp(params));
-            else if (method == "textDocument/inlayHint") SendResponse(id, InlayHints(params));
-            else if (method == "textDocument/semanticTokens/full") SendResponse(id, SemanticTokens(params));
-            else if (method == "textDocument/documentSymbol") SendResponse(id, DocumentSymbols(params));
-            else if (method == "textDocument/foldingRange") SendResponse(id, FoldingRanges(params));
-            else if (method == "textDocument/selectionRange") SendResponse(id, SelectionRanges(params));
-            else if (method == "workspace/symbol") SendResponse(id, WorkspaceSymbols(params));
-            else SendError(id, -32601, "Method not found: " + method);
+            using Handler = std::function<std::string(LspServer&, const jsonxx::Object&)>;
+            static const std::unordered_map<std::string_view, Handler> handlers = {
+                {"textDocument/completion", [](LspServer& server, const auto& request) { return server.Completion(request); }},
+                {"completionItem/resolve", [](LspServer& server, const auto& request) { return server.CompletionResolve(request); }},
+                {"textDocument/hover", [](LspServer& server, const auto& request) { return server.Hover(request); }},
+                {"textDocument/definition", [](LspServer& server, const auto& request) { return server.Definition(request); }},
+                {"textDocument/declaration", [](LspServer& server, const auto& request) { return server.Declaration(request); }},
+                {"textDocument/typeDefinition", [](LspServer& server, const auto& request) { return server.TypeDefinition(request); }},
+                {"textDocument/implementation", [](LspServer& server, const auto& request) { return server.Implementation(request); }},
+                {"textDocument/references", [](LspServer& server, const auto& request) { return server.References(request); }},
+                {"textDocument/prepareRename", [](LspServer& server, const auto& request) { return server.PrepareRename(request); }},
+                {"textDocument/rename", [](LspServer& server, const auto& request) { return server.Rename(request); }},
+                {"textDocument/documentHighlight", [](LspServer& server, const auto& request) { return server.DocumentHighlights(request); }},
+                {"textDocument/signatureHelp", [](LspServer& server, const auto& request) { return server.SignatureHelp(request); }},
+                {"textDocument/inlayHint", [](LspServer& server, const auto& request) { return server.InlayHints(request); }},
+                {"textDocument/semanticTokens/full", [](LspServer& server, const auto& request) { return server.SemanticTokensFull(request); }},
+                {"textDocument/semanticTokens/range", [](LspServer& server, const auto& request) { return server.SemanticTokens(request); }},
+                {"textDocument/semanticTokens/full/delta", [](LspServer& server, const auto& request) { return server.SemanticTokensDelta(request); }},
+                {"textDocument/documentSymbol", [](LspServer& server, const auto& request) { return server.DocumentSymbols(request); }},
+                {"textDocument/foldingRange", [](LspServer& server, const auto& request) { return server.FoldingRanges(request); }},
+                {"textDocument/selectionRange", [](LspServer& server, const auto& request) { return server.SelectionRanges(request); }},
+                {"textDocument/formatting", [](LspServer& server, const auto& request) { return server.Formatting(request, false); }},
+                {"textDocument/rangeFormatting", [](LspServer& server, const auto& request) { return server.Formatting(request, true); }},
+                {"textDocument/codeAction", [](LspServer& server, const auto& request) { return server.CodeActions(request); }},
+                {"textDocument/documentLink", [](LspServer& server, const auto& request) { return server.DocumentLinks(request); }},
+                {"typeHierarchy/prepare", [](LspServer& server, const auto& request) { return server.TypeHierarchyPrepare(request); }},
+                {"typeHierarchy/supertypes", [](LspServer& server, const auto& request) { return server.TypeHierarchyRelated(request, true); }},
+                {"typeHierarchy/subtypes", [](LspServer& server, const auto& request) { return server.TypeHierarchyRelated(request, false); }},
+                {"textDocument/prepareCallHierarchy", [](LspServer& server, const auto& request) { return server.CallHierarchyPrepare(request); }},
+                {"callHierarchy/incomingCalls", [](LspServer& server, const auto& request) { return server.CallHierarchyRelated(request, true); }},
+                {"callHierarchy/outgoingCalls", [](LspServer& server, const auto& request) { return server.CallHierarchyRelated(request, false); }},
+                {"workspace/symbol", [](LspServer& server, const auto& request) { return server.WorkspaceSymbols(request); }}
+            };
+            const auto handler = handlers.find(method);
+            if (handler == handlers.end()) {
+                SendError(id, -32601, "Method not found: " + method);
+                return;
+            }
+            SendResponse(id, handler->second(*this, params));
+        }
+
+        const Document *FindDocument(const jsonxx::Object &params) const {
+            if (!params.has<jsonxx::Object>("textDocument")) return nullptr;
+            const auto uri = StringField(params.get<jsonxx::Object>("textDocument"), "uri");
+            const auto found = documents_.find(uri);
+            return found == documents_.end() ? nullptr : &found->second;
         }
 
         bool ReadDocumentPosition(const jsonxx::Object &params, const Document *&document, Position &position) const {
-            if (!params.has<jsonxx::Object>("textDocument") || !params.has<jsonxx::Object>("position")) return false;
-            const auto uri = StringField(params.get<jsonxx::Object>("textDocument"), "uri");
-            const auto found = documents_.find(uri);
-            if (found == documents_.end()) return false;
-            document = &found->second;
+            if (!params.has<jsonxx::Object>("position")) return false;
+            document = FindDocument(params);
+            if (!document) return false;
             position = ReadPosition(params.get<jsonxx::Object>("position"));
             return true;
         }
@@ -2444,13 +2517,21 @@ namespace {
             std::size_t end = 0;
         };
 
+        struct RequestSymbolContext {
+            const Document *document = nullptr;
+            const DocumentSourceIndex *sourceIndex = nullptr;
+            Position position;
+            Word word;
+            std::size_t tokenIndex = 0;
+        };
+
         struct ResolvedOccurrence {
-            std::string identity;
+            ReferenceIdentity identity;
             bool declaration = false;
         };
 
         static bool IsIdentifierByte(const unsigned char character) {
-            return std::isalnum(character) || character == '_';
+            return IdentifierPart(character);
         }
 
         static Word WordAt(const DocumentSourceIndex &sourceIndex, const Position &position) {
@@ -2459,7 +2540,7 @@ namespace {
             const auto startLine = position.line < sourceIndex.lineStarts.size()
                                        ? sourceIndex.lineStarts[position.line]
                                        : text.size();
-            const auto endLine = LineEnd(text, startLine);
+                const auto endLine = angelscript_lsp::source_index::LineEnd(sourceIndex, startLine);
             std::size_t start = offset;
             std::size_t end = offset;
             while (start > startLine && IsIdentifierByte(static_cast<unsigned char>(text[start - 1]))) --start;
@@ -2467,12 +2548,21 @@ namespace {
             return {text.substr(start, end - start), start, end};
         }
 
-        Word IdentifierAt(const Document &document, const Position &position) const {
-            const auto &sourceIndex = SourceIndex(document);
-            const auto tokenIndex = IdentifierTokenAt(sourceIndex, OffsetAt(sourceIndex, position));
-            if (tokenIndex >= sourceIndex.tokens.size()) return {};
-            const auto &token = sourceIndex.tokens[tokenIndex];
-            return {token.text, token.start, token.end};
+        bool ReadRequestSymbolContext(const jsonxx::Object &params, const bool identifierOnly,
+                                      RequestSymbolContext &context) const {
+            if (!ReadDocumentPosition(params, context.document, context.position)) return false;
+            context.sourceIndex = &SourceIndex(*context.document);
+            if (identifierOnly) {
+                context.tokenIndex = IdentifierTokenAt(*context.sourceIndex,
+                                                       OffsetAt(*context.sourceIndex, context.position));
+                if (context.tokenIndex >= context.sourceIndex->tokens.size()) return false;
+                const auto &token = context.sourceIndex->tokens[context.tokenIndex];
+                context.word = {token.text, token.start, token.end};
+                return true;
+            }
+            context.word = WordAt(*context.sourceIndex, context.position);
+            context.tokenIndex = IdentifierTokenAt(*context.sourceIndex, context.word.start);
+            return context.tokenIndex < context.sourceIndex->tokens.size();
         }
 
         std::vector<const Symbol *> FindSymbols(const std::string &word, const std::string &currentPath,
@@ -2499,6 +2589,7 @@ namespace {
                 const auto depth = memberDepth(symbol);
                 return depth >= hierarchy.size() || depth > nearestMemberDepth;
             });
+            const auto &currentPathKey = PathKey(currentPath);
             std::ranges::stable_sort(matches, [&](const Symbol *left, const Symbol *right) {
                 const auto leftDepth = !qualified && !hierarchy.empty() && IsClassMember(*left)
                                            ? memberDepth(left)
@@ -2518,8 +2609,10 @@ namespace {
                 const bool leftSourceDeclaration = IsClassMember(*left) && left->sourceIndexed;
                 const bool rightSourceDeclaration = IsClassMember(*right) && right->sourceIndexed;
                 if (leftSourceDeclaration != rightSourceDeclaration) return leftSourceDeclaration;
-                const bool leftLocal = !currentPath.empty() && Lower(left->path) == Lower(currentPath);
-                const bool rightLocal = !currentPath.empty() && Lower(right->path) == Lower(currentPath);
+                const bool leftLocal = !currentPath.empty() &&
+                    left->pathKey == currentPathKey;
+                const bool rightLocal = !currentPath.empty() &&
+                    right->pathKey == currentPathKey;
                 if (leftLocal != rightLocal) return leftLocal;
                 return left->row > right->row;
             });
@@ -2529,10 +2622,13 @@ namespace {
         std::string Completion(const jsonxx::Object &params) const {
             const Document *document = nullptr;
             Position position;
-            if (!ReadDocumentPosition(params, document, position)) return "{\"isIncomplete\":false,\"items\":[]}";
+            if (!ReadDocumentPosition(params, document, position))
+                return analysis_json::JsonObjectBuilder().Boolean("isIncomplete", false).Raw("items", "[]").Finish();
             const auto &sourceIndex = SourceIndex(*document);
             const auto word = WordAt(sourceIndex, position);
             const auto offset = OffsetAt(sourceIndex, position);
+            if (IsCompletionPositionMasked(sourceIndex, offset))
+                return analysis_json::JsonObjectBuilder().Boolean("isIncomplete", false).Raw("items", "[]").Finish();
             const auto enclosingClass = EnclosingClassAt(sourceIndex, offset);
             const auto lineStart = position.line < sourceIndex.lineStarts.size()
                                        ? sourceIndex.lineStarts[position.line]
@@ -2540,43 +2636,41 @@ namespace {
             std::string linePrefix = document->text.substr(lineStart, offset - lineStart);
             const auto lineTokens = Tokenize(*lexerEngine_.engine, linePrefix);
             const auto &declarations = sourceIndex.declarations;
-            const auto cursor = std::lower_bound(sourceIndex.tokens.begin(), sourceIndex.tokens.end(), word.start,
-                                                 [](const Token &token, const std::size_t position) {
-                                                     return token.start < position;
-                                                 });
+            const auto cursor = script_tokenizer::LowerBoundByStart(sourceIndex.tokens, word.start);
             AccessContext access;
             if (cursor != sourceIndex.tokens.end() && cursor->start == word.start && IsIdentifier(*cursor)) {
                 access = QueryAt(*document, sourceIndex,
                                  static_cast<std::size_t>(cursor - sourceIndex.tokens.begin()), word.start,
                                  false, false).access;
             } else {
-                auto completionTokens = sourceIndex.tokens;
-                auto completionCursor = std::lower_bound(completionTokens.begin(), completionTokens.end(), word.start,
-                                                         [](const Token &token, const std::size_t tokenStart) {
-                                                             return token.start < tokenStart;
-                                                         });
-                completionCursor = completionTokens.insert(completionCursor, Token{"", word.start, word.start});
-                access = ReceiverAt(*document, completionTokens,
-                                    static_cast<std::size_t>(completionCursor - completionTokens.begin()), declarations);
+                access = ReceiverAtAtOffset(*document, sourceIndex.tokens,
+                                            static_cast<std::size_t>(cursor - sourceIndex.tokens.begin()),
+                                            word.start, declarations);
             }
             const bool hasReceiver = access.qualified;
             const bool namespaceAccess = access.namespaceAccess;
             const auto &receiver = access.owner;
             const auto &receiverType = access.owner;
+            const auto receiverHierarchy = hasReceiver && !namespaceAccess && !receiverType.empty()
+                                               ? ClassHierarchy(receiverType, document->path)
+                                               : std::vector<std::string>{};
+            const auto enclosingHierarchy = !hasReceiver && !enclosingClass.empty()
+                                                ? ClassHierarchy(enclosingClass, document->path)
+                                                : std::vector<std::string>{};
+            const auto memberDepth = [&](const Symbol &symbol, const std::vector<std::string> &hierarchy) {
+                for (std::size_t depth = 0; depth < hierarchy.size(); ++depth)
+                    if (OwnerMatchesClass(symbol.owner, hierarchy[depth])) return depth;
+                return hierarchy.size();
+            };
             std::string expectedType;
             for (std::size_t index = 0; index < lineTokens.size(); ++index) {
-                if (index && lineTokens[index - 1].text != ";" && lineTokens[index - 1].text != "{" &&
-                    lineTokens[index - 1].text != "}" && lineTokens[index - 1].text != "(" &&
-                    lineTokens[index - 1].text != ",")
-                    continue;
-                const auto nameIndex = EndOfType(lineTokens, index);
-                if (nameIndex <= index || nameIndex + 1 >= lineTokens.size() ||
-                    !IsIdentifier(lineTokens[nameIndex]) || lineTokens[nameIndex + 1].text != "=")
-                    continue;
+                const auto nameIndex = DeclarationPrefixNameIndex(lineTokens, index);
+                if (nameIndex == lineTokens.size() || lineTokens[nameIndex + 1].text != "=") continue;
                 expectedType = DeclaredType(lineTokens, index, nameIndex, false);
             }
             struct Candidate {
-                const Symbol *symbol;
+                const Symbol *symbol = nullptr;
+                std::string keyword;
                 int rank;
             };
             std::vector<Candidate> candidates;
@@ -2590,12 +2684,20 @@ namespace {
                         const auto owner = Lower(symbol.owner);
                         const auto namespaceName = Lower(receiver);
                         if (owner != namespaceName && owner.find(namespaceName + "::") != 0) continue;
-                    } else if (receiverType.empty() || (symbol.kind != "method" && symbol.kind != "property") ||
-                               !OwnerMatchesClass(symbol.owner, receiverType))
+                    } else {
+                        if (receiverType.empty() || (symbol.kind != "method" && symbol.kind != "property")) continue;
+                        if (receiverHierarchy.empty() ? !OwnerMatchesClass(symbol.owner, receiverType)
+                                                      : memberDepth(symbol, receiverHierarchy) >=
+                                                            receiverHierarchy.size())
+                            continue;
+                    }
+                } else if (IsClassMember(symbol)) {
+                    if (enclosingClass.empty()) continue;
+                    if (enclosingHierarchy.empty() ? !OwnerMatchesClass(symbol.owner, enclosingClass)
+                                                   : memberDepth(symbol, enclosingHierarchy) >=
+                                                         enclosingHierarchy.size())
                         continue;
-                } else if (IsClassMember(symbol) &&
-                           (enclosingClass.empty() || !OwnerMatchesClass(symbol.owner, enclosingClass)))
-                    continue;
+                }
                 int rank = (match == 0 ? 0 : 100) + static_cast<int>(match) + static_cast<int>(symbol.name.size() / 4);
                 if (!expectedType.empty() && !symbol.returnType.empty()) {
                     if (Lower(symbol.returnType) == Lower(expectedType)) rank -= 30;
@@ -2603,64 +2705,181 @@ namespace {
                              (Lower(expectedType) == "float" || Lower(expectedType) == "double"))
                         rank -= 10;
                 }
-                candidates.push_back({&symbol, rank});
+                candidates.push_back({&symbol, {}, rank});
+            }
+
+            if (!hasReceiver) {
+                static const std::vector<std::string> keywords{
+                    "abstract", "and", "as", "auto", "this", "bool", "break", "case", "cast", "class", "const",
+                    "continue", "default", "do", "double", "else", "enum", "false", "final", "float", "for",
+                    "from", "funcdef", "if", "import", "in", "inout", "int", "interface", "is", "isa",
+                    "mixin", "namespace", "not", "null", "or", "out", "override", "private", "protected",
+                    "return", "shared", "super", "switch", "this", "true", "typedef", "uint", "void", "while",
+                    "xor"
+                };
+                for (const auto &keyword : keywords) {
+                    const auto match = keyword.find(prefix);
+                    if (match == std::string::npos) continue;
+                    const auto rank = (match == 0 ? 0 : 100) + static_cast<int>(match) - 10;
+                    candidates.push_back({nullptr, keyword, rank});
+                }
             }
             std::ranges::stable_sort(candidates, [](const Candidate &left, const Candidate &right) {
                 if (left.rank != right.rank) return left.rank < right.rank;
-                return left.symbol->name < right.symbol->name;
+                const auto &leftName = left.symbol ? left.symbol->name : left.keyword;
+                const auto &rightName = right.symbol ? right.symbol->name : right.keyword;
+                return leftName < rightName;
             });
-            std::string items = "[";
-            std::set<std::string> seen;
+            analysis_json::JsonArrayBuilder items;
+            std::set<std::tuple<bool, std::string, std::string>> seen;
             std::size_t emitted = 0;
+            bool incomplete = false;
+            const auto start = PositionAt(sourceIndex, word.start);
             for (const auto &candidate: candidates) {
-                const auto &symbol = *candidate.symbol;
-                const auto key = symbol.name + "\n" + symbol.detail;
+                const auto *symbol = candidate.symbol;
+                const auto &label = symbol ? symbol->name : candidate.keyword;
+                const auto detail = symbol ? symbol->detail : std::string("AngelScript keyword");
+                const auto key = std::tuple{symbol == nullptr, label, detail};
                 if (!seen.insert(key).second) continue;
-                if (emitted) items += ',';
+                if (emitted >= static_cast<std::size_t>(maxCompletionItems_)) {
+                    incomplete = true;
+                    break;
+                }
                 std::ostringstream sortKey;
                 sortKey << std::setw(5) << std::setfill('0') << std::max(0, candidate.rank + 1000);
                 const auto sortText = sortKey.str();
-                items += "{\"label\":" + JsonQuote(symbol.name) + ",\"kind\":" + std::to_string(
-                            LspCompletionKind(symbol.kind)) +
-                        ",\"detail\":" + JsonQuote(symbol.detail) + ",\"sortText\":" + JsonQuote(sortText) +
-                        ",\"textEdit\":{\"range\":{\"start\":{\"line\":" + std::to_string(position.line) +
-                        ",\"character\":" + std::to_string(PositionAt(sourceIndex, word.start).character) +
-                        "},\"end\":{\"line\":" + std::to_string(position.line) + ",\"character\":" +
-                        std::to_string(position.character) + "}},\"newText\":" + JsonQuote(symbol.name) + "}}";
-                if (++emitted >= static_cast<std::size_t>(maxCompletionItems_)) break;
+                const auto kind = symbol ? LspCompletionKind(symbol->kind) : 14;
+                std::string insertion = label;
+                bool snippet = false;
+                if (symbol && completionSnippetSupport_ && IsCallable(symbol->kind)) {
+                    auto following = word.end;
+                    while (following < sourceIndex.sourceText.size() &&
+                           std::isspace(static_cast<unsigned char>(sourceIndex.sourceText[following])))
+                        ++following;
+                    if (following >= sourceIndex.sourceText.size() || sourceIndex.sourceText[following] != '(') {
+                        insertion += '(';
+                        const auto parameters = CompletionParameterNames(*symbol);
+                        for (std::size_t index = 0; index < parameters.size(); ++index) {
+                            if (index) insertion += ", ";
+                            insertion += "${" + std::to_string(index + 1) + ":" +
+                                         EscapeSnippetPlaceholder(parameters[index]) + "}";
+                        }
+                        insertion += ")$0";
+                        snippet = true;
+                    }
+                }
+                const auto textEdit = analysis_json::JsonObjectBuilder()
+                    .Raw("range", RangeJson(start, position))
+                    .String("newText", insertion)
+                    .Finish();
+                analysis_json::JsonObjectBuilder item;
+                item.String("label", label)
+                    .Number("kind", kind)
+                    .String("detail", detail)
+                    .String("sortText", sortText)
+                    .Raw("textEdit", textEdit);
+                if (snippet) item.Number("insertTextFormat", 2);
+                if (symbol) {
+                    item.Raw("data", analysis_json::JsonObjectBuilder()
+                        .String("path", symbol->path)
+                        .String("name", symbol->name)
+                        .String("kind", symbol->kind)
+                        .String("owner", symbol->owner)
+                        .String("detail", symbol->detail)
+                        .Number("row", symbol->row)
+                        .Number("column", symbol->column)
+                        .Finish());
+                }
+                items.Raw(item.Finish());
+                ++emitted;
             }
-            items += ']';
-            return "{\"isIncomplete\":false,\"items\":" + items + "}";
+            return analysis_json::JsonObjectBuilder()
+                .Boolean("isIncomplete", incomplete)
+                .Raw("items", items.Finish())
+                .Finish();
+        }
+
+        std::string CompletionResolve(const jsonxx::Object &params) const {
+            if (!params.has<jsonxx::Object>("data")) return params.json();
+            const auto data = params.get<jsonxx::Object>("data");
+            const auto path = StringField(data, "path");
+            const auto name = StringField(data, "name");
+            const auto kind = StringField(data, "kind");
+            if (name.empty() || kind.empty()) return params.json();
+            const auto owner = StringField(data, "owner");
+            const auto detail = StringField(data, "detail");
+            auto symbol = symbols_.end();
+            if (!path.empty()) {
+                const auto &pathKey = PathKey(path);
+                symbol = std::ranges::find_if(symbols_, [&](const Symbol &candidate) {
+                    return candidate.name == name && candidate.kind == kind && candidate.owner == owner &&
+                           candidate.row == IntegerField(data, "row") &&
+                           candidate.column == IntegerField(data, "column") &&
+                           !candidate.path.empty() && candidate.pathKey == pathKey;
+                });
+            }
+            if (symbol == symbols_.end()) {
+                symbol = std::ranges::find_if(symbols_, [&](const Symbol &candidate) {
+                    return candidate.nativeApi && candidate.name == name && candidate.kind == kind &&
+                           candidate.owner == owner && (detail.empty() || candidate.detail == detail);
+                });
+            }
+            if (symbol == symbols_.end()) return params.json();
+            const auto documentation = SymbolDocumentation(*symbol);
+            if (documentation.empty()) return params.json();
+            jsonxx::Object resolved = params;
+            const auto documentationObject = analysis_json::JsonObjectBuilder()
+                .String("kind", completionMarkdownSupport_ ? "markdown" : "plaintext")
+                .String("value", documentation)
+                .Finish();
+            jsonxx::Object parsedDocumentation;
+            if (!parsedDocumentation.parse(documentationObject)) return params.json();
+            resolved.import("documentation", jsonxx::Value(parsedDocumentation));
+            return resolved.json();
+        }
+
+        std::string Formatting(const jsonxx::Object &params, const bool rangeOnly) const {
+            const auto *found = FindDocument(params);
+            if (!found) return "[]";
+            return angelscript_lsp::features::text_document::Formatting(SourceIndex(*found), params, rangeOnly);
+        }
+
+        std::string CodeActions(const jsonxx::Object &params) const {
+            const auto *found = FindDocument(params);
+            if (!found) return "[]";
+            const auto &pathKey = PathKey(found->path);
+            const auto conversions = conversionHintsByPath_.find(pathKey);
+            if (conversions == conversionHintsByPath_.end()) return "[]";
+            return angelscript_lsp::features::text_document::CodeActions(
+                SourceIndex(*found), found->uri, conversions->second, params);
+        }
+
+        std::string DocumentLinks(const jsonxx::Object &params) const {
+            const auto *found = FindDocument(params);
+            if (!found) return "[]";
+            return angelscript_lsp::features::text_document::DocumentLinks(SourceIndex(*found), found->path);
         }
 
         std::string Hover(const jsonxx::Object &params) const {
-            const Document *document = nullptr;
-            Position position;
-            if (!ReadDocumentPosition(params, document, position)) return "null";
-            const auto &sourceIndex = SourceIndex(*document);
-            const auto word = WordAt(sourceIndex, position);
-            const auto &tokens = sourceIndex.tokens;
-            const auto found = std::lower_bound(tokens.begin(), tokens.end(), word.start,
-                                                [](const Token &token, const std::size_t offset) {
-                                                    return token.start < offset;
-                                                });
-            SymbolQuery query;
-            if (found != tokens.end() && found->start == word.start && found->tokenClass == asTC_IDENTIFIER) {
-                const auto tokenIndex = static_cast<std::size_t>(found - tokens.begin());
-                query = QueryAt(*document, sourceIndex, tokenIndex, word.start);
-                if (const auto *declaration = query.local) {
-                    auto type = ReflectedLocalType(*document, sourceIndex, *declaration, declaration->name);
-                    if (type.empty()) type = declaration->displayType;
-                    while (!type.empty() && std::isspace(static_cast<unsigned char>(type.back()))) type.pop_back();
-                    if (type.empty()) type = declaration->name;
-                    const auto start = PositionAt(sourceIndex, word.start);
-                    const auto end = PositionAt(sourceIndex, word.end);
-                    const auto markdown = "```angelscript\n" + type + " " + declaration->name + "\n```";
-                    return "{\"contents\":{\"kind\":\"markdown\",\"value\":" + JsonQuote(markdown) +
-                           "},\"range\":{\"start\":{\"line\":" + std::to_string(start.line) +
-                           ",\"character\":" + std::to_string(start.character) + "},\"end\":{\"line\":" +
-                           std::to_string(end.line) + ",\"character\":" + std::to_string(end.character) + "}}}";
-                }
+            RequestSymbolContext request;
+            if (!ReadRequestSymbolContext(params, false, request)) return "null";
+            const auto &document = *request.document;
+            const auto &sourceIndex = *request.sourceIndex;
+            const auto &word = request.word;
+            const auto query = QueryAt(document, sourceIndex, request.tokenIndex, word.start);
+            if (const auto *declaration = query.local) {
+                auto type = ReflectedLocalType(document, sourceIndex, *declaration, declaration->name);
+                if (type.empty()) type = declaration->displayType;
+                while (!type.empty() && std::isspace(static_cast<unsigned char>(type.back()))) type.pop_back();
+                if (type.empty()) type = declaration->name;
+                const auto start = PositionAt(sourceIndex, word.start);
+                const auto end = PositionAt(sourceIndex, word.end);
+                const auto contents = hoverMarkdownSupport_
+                                          ? "```angelscript\n" + type + " " + declaration->name + "\n```"
+                                          : type + " " + declaration->name;
+                return "{\"contents\":{\"kind\":" + JsonQuote(hoverMarkdownSupport_ ? "markdown" : "plaintext") +
+                       ",\"value\":" + JsonQuote(contents) +
+                       "},\"range\":" + RangeJson(start, end) + "}";
             }
             const auto &matches = query.candidates;
             if (matches.empty()) return "null";
@@ -2671,55 +2890,438 @@ namespace {
             const auto owner = symbol.owner.empty()
                                    ? std::string()
                                    : "\n\n" + symbol.kind + " of `" + symbol.owner + "`";
-            const auto markdown = "```angelscript\n" + detail + "\n```" +
-                                  (owner.empty() ? std::string{} : owner);
-            return "{\"contents\":{\"kind\":\"markdown\",\"value\":" + JsonQuote(markdown) +
-                   "},\"range\":{\"start\":{\"line\":" +
-                   std::to_string(start.line) + ",\"character\":" + std::to_string(start.character) +
-                   "},\"end\":{\"line\":" + std::to_string(end.line) + ",\"character\":" + std::to_string(end.character)
-                   + "}}}";
+            const auto documentation = SymbolDocumentation(symbol);
+            const auto contents = hoverMarkdownSupport_
+                                      ? "```angelscript\n" + detail + "\n```" + owner +
+                                            (documentation.empty() ? std::string{} : "\n\n" + documentation)
+                                      : detail + (symbol.owner.empty() ? std::string{} :
+                                                  "\n\n" + symbol.kind + " of " + symbol.owner) +
+                                            (documentation.empty() ? std::string{} : "\n\n" + documentation);
+            return "{\"contents\":{\"kind\":" + JsonQuote(hoverMarkdownSupport_ ? "markdown" : "plaintext") +
+                   ",\"value\":" + JsonQuote(contents) +
+                   "},\"range\":" + RangeJson(start, end) + "}";
         }
 
         std::string Definition(const jsonxx::Object &params) const {
-            const Document *document = nullptr;
-            Position position;
-            if (!ReadDocumentPosition(params, document, position)) return "[]";
-            const auto &sourceIndex = SourceIndex(*document);
-            const auto word = WordAt(sourceIndex, position);
-            const auto token = std::lower_bound(sourceIndex.tokens.begin(), sourceIndex.tokens.end(), word.start,
-                                                [](const Token &candidate, const std::size_t offset) {
-                                                    return candidate.start < offset;
-                                                });
-            SymbolQuery query;
-            if (token != sourceIndex.tokens.end() && token->start == word.start &&
-                token->tokenClass == asTC_IDENTIFIER) {
-                const auto tokenIndex = static_cast<std::size_t>(token - sourceIndex.tokens.begin());
-                query = QueryAt(*document, sourceIndex, tokenIndex, word.start);
-                if (const auto *local = query.local) {
-                    const auto start = PositionAt(sourceIndex, local->start);
-                    const auto end = PositionAt(sourceIndex, local->start + local->name.size());
-                    return "[{\"uri\":" + JsonQuote(document->uri) + ",\"range\":{\"start\":{\"line\":" +
-                           std::to_string(start.line) + ",\"character\":" + std::to_string(start.character) +
-                           "},\"end\":{\"line\":" + std::to_string(end.line) + ",\"character\":" +
-                           std::to_string(end.character) + "}}}]";
+            RequestSymbolContext request;
+            if (!ReadRequestSymbolContext(params, false, request)) return "[]";
+            const auto &document = *request.document;
+            const auto &sourceIndex = *request.sourceIndex;
+            const auto &word = request.word;
+            const auto query = QueryAt(document, sourceIndex, request.tokenIndex, word.start);
+            if (const auto *local = query.local) {
+                const auto start = PositionAt(sourceIndex, local->start);
+                const auto end = PositionAt(sourceIndex, local->start + local->name.size());
+                return "[" + LocationJson(document.uri, start, end) + "]";
+            }
+            if (!query.compilerTargets.empty()) {
+                analysis_json::JsonArrayBuilder definitions;
+                bool hasDefinitions = false;
+                std::set<std::tuple<std::string, std::size_t, std::size_t>> emitted;
+                for (const auto *target : query.compilerTargets) {
+                    const auto declaration = CompilerTargetDeclaration(*target);
+                    if (!declaration || !emitted.emplace(PathKey(declaration->path), declaration->start,
+                                                         declaration->end).second)
+                        continue;
+                    const auto declarationIndex = SourceIndexForPath(declaration->path);
+                    if (!declarationIndex) continue;
+                    const auto start = PositionAt(*declarationIndex, declaration->start);
+                    const auto end = PositionAt(*declarationIndex, declaration->end);
+                    definitions.Raw(LocationJson(UriForPath(declaration->path), start, end));
+                    hasDefinitions = true;
                 }
+                if (hasDefinitions) return definitions.Finish();
             }
             for (const auto *symbol: query.candidates) {
                 if (symbol->path.empty() || symbol->row <= 0) continue;
                 const auto uri = UriForPath(symbol->path);
-                const auto line = symbol->row - 1;
-                const auto source = SourceForPath(symbol->path);
-                const auto lineText = LineText(source, static_cast<std::size_t>(std::max(0, line)));
-                const int character = static_cast<int>(Utf16LengthForByteColumn(lineText,
-                    static_cast<std::size_t>(std::max(0, symbol->column - 1))));
-                const auto end = character + (character < static_cast<int>(Utf16Length(lineText, 0, lineText.size()))
-                                                  ? 1
-                                                  : 0);
-                return "[{\"uri\":" + JsonQuote(uri) + ",\"range\":{\"start\":{\"line\":" +
-                       std::to_string(line) + ",\"character\":" + std::to_string(character) + "},\"end\":{\"line\":" +
-                       std::to_string(line) + ",\"character\":" + std::to_string(end) + "}}}]";
+                const auto declaration = FindDeclarationToken(symbol->path, symbol->name, symbol->row,
+                                                               symbol->column);
+                if (declaration) {
+                    const auto declarationIndex = SourceIndexForPath(declaration->path);
+                    if (declarationIndex) {
+                        const auto start = PositionAt(*declarationIndex, declaration->start);
+                        const auto end = PositionAt(*declarationIndex, declaration->end);
+                        return "[" + LocationJson(uri, start, end) + "]";
+                    }
+                }
+                const auto [start, end] = CompilerLocationRange(*symbol);
+                return "[" + LocationJson(uri, start, end) + "]";
             }
             return "[]";
+        }
+
+        std::string Declaration(const jsonxx::Object &params) const {
+            return Definition(params);
+        }
+
+        std::optional<std::string> SymbolLocationJson(const Symbol &symbol) const {
+            if (symbol.path.empty() || symbol.row <= 0) return std::nullopt;
+            const auto declaration = FindDeclarationToken(symbol.path, symbol.name, symbol.row, symbol.column);
+            if (!declaration) return std::nullopt;
+            const auto sourceIndex = SourceIndexForPath(declaration->path);
+            if (!sourceIndex) return std::nullopt;
+            const auto start = PositionAt(*sourceIndex, declaration->start);
+            const auto end = PositionAt(*sourceIndex, declaration->end);
+            return LocationJson(UriForPath(declaration->path), start, end);
+        }
+
+        std::vector<const Symbol *> TypeSymbolsForName(std::string typeName) const {
+            while (!typeName.empty() && (typeName.back() == '&' || typeName.back() == '@' ||
+                                         std::isspace(static_cast<unsigned char>(typeName.back()))))
+                typeName.pop_back();
+            while (!typeName.empty() && std::isspace(static_cast<unsigned char>(typeName.front())))
+                typeName.erase(typeName.begin());
+            const auto array = typeName.find('<');
+            if (array != std::string::npos && typeName.ends_with('>'))
+                typeName = typeName.substr(array + 1, typeName.size() - array - 2);
+            const auto qualifier = typeName.find_last_of(" :");
+            const auto shortName = qualifier == std::string::npos ? typeName : typeName.substr(qualifier + 1);
+            std::vector<const Symbol *> result;
+            for (const auto *candidate : SymbolCandidates(shortName))
+                if (IsClassType(*candidate) &&
+                    (candidate->name == shortName || OwnerMatchesClass(candidate->name, typeName)))
+                    result.push_back(candidate);
+            return result;
+        }
+
+        std::string TypeDefinition(const jsonxx::Object &params) const {
+            RequestSymbolContext request;
+            if (!ReadRequestSymbolContext(params, false, request)) return "[]";
+            const auto &document = *request.document;
+            const auto &sourceIndex = *request.sourceIndex;
+            const auto &word = request.word;
+            const auto query = QueryAt(document, sourceIndex, request.tokenIndex, word.start);
+            std::vector<const Symbol *> types;
+            if (query.local) {
+                auto localType = ReflectedLocalType(document, sourceIndex, *query.local, query.local->name);
+                if (localType.empty()) localType = query.local->displayType;
+                types = TypeSymbolsForName(std::move(localType));
+            }
+            for (const auto *symbol : query.candidates) {
+                const auto &type = symbol->type.empty() ? symbol->returnType : symbol->type;
+                auto found = TypeSymbolsForName(type);
+                types.insert(types.end(), found.begin(), found.end());
+                if (IsClassType(*symbol)) types.push_back(symbol);
+            }
+            std::set<SymbolDeclarationKey> emitted;
+            analysis_json::JsonArrayBuilder result;
+            for (const auto *type : types) {
+                if (!emitted.insert(DeclarationKey(*type)).second) continue;
+                const auto location = SymbolLocationJson(*type);
+                if (!location) continue;
+                result.Raw(*location);
+            }
+            return result.Finish();
+        }
+
+        std::string Implementation(const jsonxx::Object &params) const {
+            RequestSymbolContext request;
+            if (!ReadRequestSymbolContext(params, false, request)) return "[]";
+            const auto &document = *request.document;
+            const auto &sourceIndex = *request.sourceIndex;
+            const auto &word = request.word;
+            const auto query = QueryAt(document, sourceIndex, request.tokenIndex, word.start);
+            std::set<std::string> owners;
+            std::string methodName;
+            std::size_t parameterCount = 0;
+            bool interfaceType = false;
+            for (const auto *symbol : query.candidates) {
+                if (symbol->nativeApi) continue;
+                if (symbol->kind == "interface") {
+                    owners.insert(symbol->name);
+                    interfaceType = true;
+                } else if (symbol->kind == "method" && !symbol->owner.empty()) {
+                    owners.insert(symbol->owner);
+                    methodName = symbol->name;
+                    parameterCount = symbol->parameters.size();
+                }
+            }
+            if (owners.empty()) return "[]";
+            std::set<SymbolDeclarationKey> emitted;
+            analysis_json::JsonArrayBuilder result;
+            for (const auto &candidate : symbols_) {
+                const bool implementingType = IsClassType(candidate) &&
+                    std::ranges::any_of(owners, [&](const std::string &owner) {
+                        return OwnerMatchesClass(candidate.baseType, owner) ||
+                               OwnerMatchesClass(owner, candidate.baseType);
+                    });
+                const bool implementingMethod = !methodName.empty() && candidate.kind == "method" &&
+                    candidate.name == methodName && candidate.parameters.size() == parameterCount &&
+                    std::ranges::any_of(owners, [&](const std::string &owner) {
+                        return OwnerMatchesClass(candidate.owner, owner) && candidate.owner != owner;
+                    });
+                if (!implementingType && !implementingMethod) continue;
+                if (interfaceType && !implementingType) continue;
+                if (!emitted.insert(DeclarationKey(candidate)).second) continue;
+                const auto location = SymbolLocationJson(candidate);
+                if (!location) continue;
+                result.Raw(*location);
+            }
+            return result.Finish();
+        }
+
+        std::string HierarchyItemJson(const Symbol &symbol, const std::string &uri,
+                                      const Position &rangeStart, const Position &rangeEnd,
+                                      const Position &selectionStart, const Position &selectionEnd,
+                                      const std::optional<std::pair<int, int>> &declarationPosition = std::nullopt) const {
+            analysis_json::JsonObjectBuilder data;
+            data.String("path", symbol.path)
+                .String("name", symbol.name)
+                .String("kind", symbol.kind);
+            if (declarationPosition)
+                data.Number("row", declarationPosition->first)
+                    .Number("column", declarationPosition->second);
+            return analysis_json::JsonObjectBuilder()
+                .String("name", symbol.name)
+                .Number("kind", LspSymbolKind(symbol.kind))
+                .String("detail", symbol.detail)
+                .String("uri", uri)
+                .Raw("range", RangeJson(rangeStart, rangeEnd))
+                .Raw("selectionRange", RangeJson(selectionStart, selectionEnd))
+                .Raw("data", data.Finish())
+                .Finish();
+        }
+
+        std::optional<std::string> TypeHierarchyItemJson(const Symbol &symbol) const {
+            if (!IsClassType(symbol) || symbol.path.empty() || symbol.row <= 0) return std::nullopt;
+            const auto declaration = FindDeclarationToken(symbol.path, symbol.name, symbol.row, symbol.column);
+            if (!declaration) return std::nullopt;
+            const auto sourceIndex = SourceIndexForPath(declaration->path);
+            if (!sourceIndex) return std::nullopt;
+            const auto start = PositionAt(*sourceIndex, declaration->start);
+            const auto end = PositionAt(*sourceIndex, declaration->end);
+            return HierarchyItemJson(symbol, UriForPath(declaration->path), start, end, start, end);
+        }
+
+        std::string TypeHierarchyPrepare(const jsonxx::Object &params) const {
+            RequestSymbolContext request;
+            if (!ReadRequestSymbolContext(params, false, request)) return "[]";
+            const auto &document = *request.document;
+            const auto &sourceIndex = *request.sourceIndex;
+            const auto &word = request.word;
+            const auto query = QueryAt(document, sourceIndex, request.tokenIndex, word.start);
+            analysis_json::JsonArrayBuilder result;
+            std::set<SymbolDeclarationKey> emitted;
+            for (const auto *symbol : query.candidates) {
+                if (!emitted.insert(DeclarationKey(*symbol)).second) continue;
+                const auto item = TypeHierarchyItemJson(*symbol);
+                if (!item) continue;
+                result.Raw(*item);
+            }
+            return result.Finish();
+        }
+
+        bool SymbolMatchesHierarchyData(const Symbol &symbol, const std::string &pathKey,
+                                        const std::string &name, const std::string &kind,
+                                        const std::optional<std::pair<int, int>> &location) const {
+            return symbol.name == name && symbol.kind == kind &&
+                   symbol.pathKey == pathKey &&
+                   (!location || (symbol.row == location->first && symbol.column == location->second));
+        }
+
+        std::string TypeHierarchyRelated(const jsonxx::Object &params, const bool supertypes) const {
+            if (!params.has<jsonxx::Object>("item")) return "[]";
+            const auto item = params.get<jsonxx::Object>("item");
+            if (!item.has<jsonxx::Object>("data")) return "[]";
+            const auto data = item.get<jsonxx::Object>("data");
+            const auto &pathKey = PathKey(StringField(data, "path"));
+            const auto name = StringField(data, "name");
+            const auto kind = StringField(data, "kind");
+            const auto selected = std::ranges::find_if(symbols_, [&](const Symbol &symbol) {
+                return SymbolMatchesHierarchyData(symbol, pathKey, name, kind, std::nullopt);
+            });
+            if (selected == symbols_.end()) return "[]";
+            analysis_json::JsonArrayBuilder result;
+            std::set<SymbolDeclarationKey> emitted;
+            for (const auto &candidate : symbols_) {
+                if (!IsClassType(candidate)) continue;
+                const bool related = supertypes
+                    ? (!selected->baseType.empty() &&
+                       (OwnerMatchesClass(candidate.name, selected->baseType) ||
+                        OwnerMatchesClass(selected->baseType, candidate.name)))
+                    : (!candidate.baseType.empty() &&
+                       (OwnerMatchesClass(candidate.baseType, selected->name) ||
+                        OwnerMatchesClass(selected->name, candidate.baseType)));
+                if (!related) continue;
+                if (!emitted.insert(DeclarationKey(candidate)).second) continue;
+                const auto hierarchyItem = TypeHierarchyItemJson(candidate);
+                if (!hierarchyItem) continue;
+                result.Raw(*hierarchyItem);
+            }
+            return result.Finish();
+        }
+
+        std::optional<std::string> CallHierarchyItemJson(const Symbol &symbol) const {
+            if (symbol.kind != "function" && symbol.kind != "method") return std::nullopt;
+            const auto declaration = FindDeclarationToken(symbol.path, symbol.name, symbol.row, symbol.column);
+            if (!declaration) return std::nullopt;
+            const auto sourceIndex = SourceIndexForPath(declaration->path);
+            if (!sourceIndex) return std::nullopt;
+            const auto *function = angelscript_lsp::source_structure::FindFunction(
+                sourceIndex->structure, declaration->start, symbol.name);
+            const auto rangeStart = function && function->hasRange
+                                        ? function->range.start
+                                        : declaration->start;
+            const auto rangeEnd = function && function->hasRange
+                                      ? function->range.end
+                                      : declaration->end;
+            const auto start = PositionAt(*sourceIndex, rangeStart);
+            const auto end = PositionAt(*sourceIndex, rangeEnd);
+            const auto selectionStart = PositionAt(*sourceIndex, declaration->start);
+            const auto selectionEnd = PositionAt(*sourceIndex, declaration->end);
+            return HierarchyItemJson(symbol, UriForPath(declaration->path), start, end,
+                                     selectionStart, selectionEnd, std::pair{symbol.row, symbol.column});
+        }
+
+        const Symbol *CallHierarchySymbol(const jsonxx::Object &item) const {
+            if (!item.has<jsonxx::Object>("data")) return nullptr;
+            const auto data = item.get<jsonxx::Object>("data");
+            const auto path = StringField(data, "path");
+            const auto name = StringField(data, "name");
+            const auto kind = StringField(data, "kind");
+            const auto location = std::pair{IntegerField(data, "row"), IntegerField(data, "column")};
+            const auto &pathKey = PathKey(path);
+            const auto found = std::ranges::find_if(symbols_, [&](const Symbol &symbol) {
+                return SymbolMatchesHierarchyData(symbol, pathKey, name, kind, location);
+            });
+            return found == symbols_.end() ? nullptr : &*found;
+        }
+
+        std::string CallHierarchyPrepare(const jsonxx::Object &params) const {
+            RequestSymbolContext request;
+            if (!ReadRequestSymbolContext(params, false, request)) return "[]";
+            const auto &document = *request.document;
+            const auto &sourceIndex = *request.sourceIndex;
+            const auto &word = request.word;
+            const auto query = QueryAt(document, sourceIndex, request.tokenIndex, word.start);
+            std::vector<const Symbol *> candidates = query.candidates;
+            for (const auto *target : query.compilerTargets) {
+                const auto resolved = CompilerTargetSymbols(*target);
+                candidates.insert(candidates.end(), resolved.begin(), resolved.end());
+            }
+            analysis_json::JsonArrayBuilder result;
+            std::set<SymbolDeclarationKey> emitted;
+            for (const auto *candidate : candidates) {
+                if (!emitted.insert(DeclarationKey(*candidate)).second) continue;
+                const auto item = CallHierarchyItemJson(*candidate);
+                if (!item) continue;
+                result.Raw(*item);
+            }
+            return result.Finish();
+        }
+
+        std::string CallHierarchyRelated(const jsonxx::Object &params, const bool incoming) const {
+            if (!params.has<jsonxx::Object>("item")) return "[]";
+            const auto item = params.get<jsonxx::Object>("item");
+            const auto *selected = CallHierarchySymbol(item);
+            if (!selected) return "[]";
+            const auto selectedDeclaration = FindDeclarationToken(
+                selected->path, selected->name, selected->row, selected->column);
+            if (!selectedDeclaration) return "[]";
+
+            struct CallGroup {
+                std::string item;
+                std::vector<std::string> ranges;
+            };
+            std::map<SymbolDeclarationKey, CallGroup> calls;
+            const auto addCallSite = [&](const Symbol &symbol, const std::string &range) {
+                const auto key = DeclarationKey(symbol);
+                auto group = calls.find(key);
+                if (group == calls.end()) {
+                    const auto item = CallHierarchyItemJson(symbol);
+                    if (!item) return;
+                    group = calls.emplace(key, CallGroup{*item, {}}).first;
+                }
+                if (std::ranges::find(group->second.ranges, range) == group->second.ranges.end())
+                    group->second.ranges.push_back(range);
+            };
+            const auto callRange = [&](const AnalysisStatementReferences &reference,
+                                       const DocumentSourceIndex &sourceIndex) {
+                const auto startLine = static_cast<std::size_t>(std::max(0, reference.row - 1));
+                const auto endLine = static_cast<std::size_t>(std::max(0, reference.endRow - 1));
+                if (startLine >= sourceIndex.lineStarts.size() || endLine >= sourceIndex.lineStarts.size())
+                    return RangeJson(Position{}, Position{});
+                const auto startOffset = std::min(sourceIndex.lineStarts[startLine] +
+                    static_cast<std::size_t>(std::max(0, reference.column - 1)), sourceIndex.sourceText.size());
+                const auto endOffset = std::min(sourceIndex.lineStarts[endLine] +
+                    static_cast<std::size_t>(std::max(0, reference.endColumn - 1)), sourceIndex.sourceText.size());
+                const auto start = PositionAt(sourceIndex, startOffset);
+                const auto end = PositionAt(sourceIndex, std::max(startOffset, endOffset));
+                return RangeJson(start, end);
+            };
+
+            const auto selectedIndex = SourceIndexForPath(selected->path);
+            const auto selectedPathKey = PathKey(selected->path);
+            const auto selectedDeclarationPathKey = PathKey(selectedDeclaration->path);
+            const angelscript_lsp::source_structure::Node *selectedFunction = nullptr;
+            if (!incoming && selectedIndex) {
+                selectedFunction = angelscript_lsp::source_structure::FindFunction(
+                    selectedIndex->structure, selectedDeclaration->start, selected->name);
+            }
+
+            for (const auto &entry : compilerReferences_) {
+                const auto &references = entry.second;
+                for (const auto &reference : references) {
+                    const auto sourceIndex = SourceIndexForPath(reference.path);
+                    if (!sourceIndex) continue;
+                    const auto line = static_cast<std::size_t>(std::max(0, reference.row - 1));
+                    if (line >= sourceIndex->lineStarts.size()) continue;
+                    const auto referenceOffset = std::min(sourceIndex->lineStarts[line] +
+                        static_cast<std::size_t>(std::max(0, reference.column - 1)),
+                        sourceIndex->sourceText.size());
+                    const auto *callerNode = angelscript_lsp::source_structure::FunctionAt(
+                        sourceIndex->structure, referenceOffset);
+                    if (!callerNode || !callerNode->hasName) continue;
+                    const auto callerPosition = PositionAt(*sourceIndex, callerNode->nameStart);
+                    const Symbol *caller = nullptr;
+                    const auto referencePathKey = PathKey(reference.path);
+                    for (const auto *candidate : SymbolCandidates(callerNode->name))
+                        if (IsCallable(candidate->kind) &&
+                            candidate->pathKey == referencePathKey &&
+                            candidate->row == static_cast<int>(callerPosition.line + 1) &&
+                            candidate->column == static_cast<int>(
+                                callerNode->nameStart - sourceIndex->lineStarts[callerPosition.line] + 1)) {
+                            caller = candidate;
+                            break;
+                        }
+                    if (!caller) continue;
+                    const auto siteRange = callRange(reference, *sourceIndex);
+                    if (incoming) {
+                        bool callsSelected = false;
+                        for (const auto &target : reference.targets) {
+                            const auto declaration = CompilerTargetDeclaration(target);
+                            if (declaration && PathKey(declaration->path) == selectedDeclarationPathKey &&
+                                declaration->start == selectedDeclaration->start) {
+                                callsSelected = true;
+                                break;
+                            }
+                        }
+                        if (!callsSelected) continue;
+                        addCallSite(*caller, siteRange);
+                    } else {
+                        if (referencePathKey != selectedPathKey ||
+                            !selectedFunction || callerNode->nameStart != selectedFunction->nameStart)
+                            continue;
+                        for (const auto &target : reference.targets) {
+                            for (const auto *candidate : CompilerTargetSymbols(target)) {
+                                addCallSite(*candidate, siteRange);
+                            }
+                        }
+                    }
+                }
+            }
+            analysis_json::JsonArrayBuilder result;
+            for (const auto &[key, group] : calls) {
+                (void)key;
+                analysis_json::JsonArrayBuilder ranges;
+                for (const auto &range : group.ranges) ranges.Raw(range);
+                result.Raw(analysis_json::JsonObjectBuilder()
+                    .Raw(incoming ? "from" : "to", group.item)
+                    .Raw("fromRanges", ranges.Finish())
+                    .Finish());
+            }
+            return result.Finish();
         }
 
         std::vector<std::pair<Position, Position> > WordReferences(const Document &document,
@@ -2736,42 +3338,54 @@ namespace {
             return result;
         }
 
-        std::string SymbolIdentity(const Symbol &symbol) const {
+        ReferenceIdentity SymbolIdentity(const Symbol &symbol) const {
             if (symbol.path.empty() || symbol.row <= 0 || symbol.column <= 0) return {};
-            const auto path = Lower(fs::path(symbol.path).lexically_normal().string());
-            return "symbol\n" + path + "\n" + std::to_string(symbol.row) + "\n" +
-                   std::to_string(symbol.column) + "\n" + symbol.name;
+            return {false, symbol.pathKey, symbol.row, symbol.column, 0, symbol.name};
+        }
+
+        bool IsNativeSymbolIdentity(const SymbolQuery &query, const ReferenceIdentity &identity) const {
+            for (const auto *candidate : query.candidates)
+                if (candidate->nativeApi && SymbolIdentity(*candidate) == identity) return true;
+            for (const auto *target : query.compilerTargets) {
+                if (!target->nativeApi) continue;
+                for (const auto *candidate : CompilerTargetSymbols(*target))
+                    if (candidate->nativeApi && SymbolIdentity(*candidate) == identity) return true;
+            }
+            return false;
+        }
+
+        bool IsRenameableIdentity(const SymbolQuery &query, const ReferenceIdentity &identity) const {
+            return !identity.empty() && !IsNativeSymbolIdentity(query, identity);
         }
 
         bool SymbolIsCurrent(const Symbol &symbol) const {
             if (symbol.path.empty() || symbol.sourceIndexed) return true;
-            const auto path = Lower(fs::path(symbol.path).lexically_normal().string());
-            for (const auto &entry: documents_)
-                if (Lower(fs::path(entry.second.path).lexically_normal().string()) == path)
-                    return entry.second.analysisCurrent;
-            return true;
+            const auto current = documentAnalysisCurrent_.find(symbol.pathKey);
+            return current == documentAnalysisCurrent_.end() || current->second;
         }
 
-        std::string SymbolDeclaredAt(const Document &document, const DocumentSourceIndex &sourceIndex,
-                                     const Token &token) const {
+        ReferenceIdentity SymbolDeclaredAt(const Document &document, const DocumentSourceIndex &sourceIndex,
+                                           const Token &token) const {
             const auto position = PositionAt(sourceIndex, token.start);
             const auto column = token.start - sourceIndex.lineStarts[position.line] + 1;
-            const auto path = Lower(fs::path(document.path).lexically_normal().string());
-            std::set<std::string> identities;
+            const auto &path = DocumentPathKey(document);
+            std::set<ReferenceIdentity> identities;
             for (const auto *symbol: SymbolCandidates(token.text)) {
                 if (!SymbolIsCurrent(*symbol) ||
-                    Lower(fs::path(symbol->path).lexically_normal().string()) != path ||
+                    symbol->pathKey != path ||
                     symbol->row != static_cast<int>(position.line + 1) ||
                     symbol->column != static_cast<int>(column))
                     continue;
                 const auto identity = SymbolIdentity(*symbol);
                 if (!identity.empty()) identities.insert(identity);
             }
-            return identities.size() == 1 ? *identities.begin() : std::string{};
+            return identities.size() == 1 ? *identities.begin() : ReferenceIdentity{};
         }
 
         ResolvedOccurrence ResolveOccurrence(const Document &document, const DocumentSourceIndex &sourceIndex,
-                                             const std::size_t tokenIndex) const {
+                                             const std::size_t tokenIndex,
+                                             const bool useCompilerTargets = true,
+                                             const SymbolQuery *precomputedQuery = nullptr) const {
             if (tokenIndex >= sourceIndex.tokens.size()) return {};
             const auto &token = sourceIndex.tokens[tokenIndex];
             if (token.tokenClass != asTC_IDENTIFIER) return {};
@@ -2779,12 +3393,67 @@ namespace {
             const bool memberAccess = tokenIndex &&
                                       (sourceIndex.tokens[tokenIndex - 1].text == "." ||
                                        sourceIndex.tokens[tokenIndex - 1].text == "::");
-            const auto query = QueryAt(document, sourceIndex, tokenIndex, token.start);
+            const auto query = precomputedQuery
+                                   ? *precomputedQuery
+                                   : QueryAt(document, sourceIndex, tokenIndex, token.start, true, true,
+                                             useCompilerTargets);
             if (!query.allCandidatesCurrent) return {};
             if (!memberAccess) {
                 if (const auto *local = query.local)
-                    return {"local\n" + Lower(fs::path(document.path).lexically_normal().string()) + "\n" +
-                            std::to_string(local->start), local->start == token.start};
+                    return {{true, DocumentPathKey(document), 0, 0, local->start, {}}, local->start == token.start};
+            }
+
+            if (useCompilerTargets && !query.compilerTargets.empty()) {
+                ReferenceIdentity resolvedIdentity;
+                bool resolvedAllTargets = true;
+                bool isDeclaration = false;
+                for (const auto *target : query.compilerTargets) {
+                    const auto &targetPathKey = target->pathKey.empty() ? PathKey(target->path) : target->pathKey;
+                    const CompilerTargetKey cacheKey{target->kind, target->name, target->owner, target->detail,
+                                                     targetPathKey, target->row, target->column};
+                    auto cachedIdentity = compilerTargetIdentityCache_.find(cacheKey);
+                    if (cachedIdentity == compilerTargetIdentityCache_.end()) {
+                        const auto declaration = CompilerTargetDeclaration(*target);
+                        if (!declaration) {
+                            resolvedAllTargets = false;
+                            break;
+                        }
+                        const auto declarationIndex = SourceIndexForPath(declaration->path);
+                        if (!declarationIndex) {
+                            resolvedAllTargets = false;
+                            break;
+                        }
+                        const auto declaredToken = script_tokenizer::LowerBoundByStart(
+                            declarationIndex->tokens, declaration->start);
+                        if (declaredToken == declarationIndex->tokens.end() || declaredToken->start != declaration->start) {
+                            resolvedAllTargets = false;
+                            break;
+                        }
+                        Document declarationDocument{UriForPath(declaration->path), declaration->path,
+                                                     {}, 0, declarationIndex};
+                        const auto declaredIndex = static_cast<std::size_t>(declaredToken - declarationIndex->tokens.begin());
+                        const auto occurrence = ResolveOccurrence(declarationDocument, *declarationIndex,
+                                                                  declaredIndex, false);
+                        if (occurrence.identity.empty()) {
+                            resolvedAllTargets = false;
+                            break;
+                        }
+                        cachedIdentity = compilerTargetIdentityCache_.emplace(
+                            cacheKey, CachedCompilerTargetIdentity{occurrence.identity, PathKey(declaration->path),
+                                                                   declaration->start}).first;
+                    }
+                    const auto &cached = cachedIdentity->second;
+                    if (resolvedIdentity.empty())
+                        resolvedIdentity = cached.identity;
+                    else if (resolvedIdentity != cached.identity) {
+                        resolvedAllTargets = false;
+                        break;
+                    }
+                    if (cached.declarationPath == DocumentPathKey(document) && cached.declarationStart == token.start)
+                        isDeclaration = true;
+                }
+                if (resolvedAllTargets && !resolvedIdentity.empty())
+                    return {resolvedIdentity, isDeclaration};
             }
 
             if (const auto declaration = SymbolDeclaredAt(document, sourceIndex, token); !declaration.empty())
@@ -2794,8 +3463,7 @@ namespace {
             const auto sameDeclaration = [](const Symbol &left, const Symbol &right) {
                 if (left.path.empty() || left.name != right.name || left.kind != right.kind ||
                     left.owner != right.owner || left.type != right.type ||
-                    Lower(fs::path(left.path).lexically_normal().string()) !=
-                    Lower(fs::path(right.path).lexically_normal().string()))
+                    left.pathKey != right.pathKey)
                     return false;
                 if (left.kind == "property") return true;
                 if (left.returnType != right.returnType || left.accessorProperty != right.accessorProperty ||
@@ -2805,7 +3473,7 @@ namespace {
                     if (left.parameters[index].type != right.parameters[index].type ||
                         left.parameters[index].flags != right.parameters[index].flags)
                         return false;
-                if (left.kind == "function" || left.kind == "method") return left.detail == right.detail;
+                if (IsCallable(left.kind)) return left.detail == right.detail;
                 return true;
             };
             std::vector<const Symbol *> canonicalCandidates;
@@ -2825,7 +3493,7 @@ namespace {
                 }
                 canonicalCandidates.push_back(symbol);
             }
-            std::set<std::string> identities;
+            std::set<ReferenceIdentity> identities;
             for (const auto *symbol: canonicalCandidates) {
                 const auto identity = SymbolIdentity(*symbol);
                 if (identity.empty()) return {};
@@ -2841,7 +3509,7 @@ namespace {
         };
 
         std::vector<IdentityReference> IdentityReferences(const Document &document, const std::string &name,
-                                                          const std::string &identity) const {
+                                                          const ReferenceIdentity &identity) const {
             std::vector<IdentityReference> result;
             if (name.empty() || identity.empty()) return result;
             const auto &sourceIndex = SourceIndex(document);
@@ -2856,85 +3524,114 @@ namespace {
                                   occurrence.declaration});
                 includedOffsets.insert(token.start);
             }
-            const auto normalizedPath = Lower(fs::path(document.path).lexically_normal().string());
+            const auto &normalizedPath = DocumentPathKey(document);
             for (const auto *symbol: SymbolCandidates(name)) {
                 if (SymbolIdentity(*symbol) != identity || !SymbolIsCurrent(*symbol) || symbol->row <= 0 ||
-                    symbol->column <= 0 || Lower(fs::path(symbol->path).lexically_normal().string()) != normalizedPath)
+                    symbol->column <= 0 || symbol->pathKey != normalizedPath)
                     continue;
-                const auto offset = OffsetForSymbol(document, *symbol);
+                const auto offset = OffsetForSymbol(sourceIndex, *symbol);
                 if (!includedOffsets.insert(offset).second) continue;
-                const auto token = std::lower_bound(sourceIndex.tokens.begin(), sourceIndex.tokens.end(), offset,
-                    [](const Token &candidate, const std::size_t byteOffset) { return candidate.start < byteOffset; });
+                const auto token = script_tokenizer::LowerBoundByStart(sourceIndex.tokens, offset);
                 if (token == sourceIndex.tokens.end() || token->start != offset || token->text != name) continue;
                 result.push_back({PositionAt(sourceIndex, token->start), PositionAt(sourceIndex, token->end), true});
             }
             return result;
         }
 
+        struct ReferenceDocument {
+            const Document *openDocument = nullptr;
+            Document indexedDocument;
+            std::string uri;
+
+            const Document &View() const { return openDocument ? *openDocument : indexedDocument; }
+        };
+
+        std::vector<ReferenceDocument> ReferenceDocuments() const {
+            std::vector<ReferenceDocument> result;
+            result.reserve(documents_.size() + analyzedSourcePaths_.size());
+            std::set<std::string> includedPaths;
+            for (const auto &entry : documents_) {
+                result.push_back({&entry.second, {}, entry.second.uri});
+                includedPaths.insert(DocumentPathKey(entry.second));
+            }
+            for (const auto &[normalizedPath, path] : analyzedSourcePaths_) {
+                if (!includedPaths.insert(normalizedPath).second) continue;
+                const auto sourceIndex = SourceIndexForPath(path);
+                if (!sourceIndex) continue;
+                const auto uri = UriFromPath(path);
+                result.push_back({nullptr, {uri, path, {}, 0, sourceIndex}, uri});
+            }
+            return result;
+        }
+
         std::string References(const jsonxx::Object &params) const {
-            const Document *document = nullptr;
-            Position position;
-            if (!ReadDocumentPosition(params, document, position)) return "[]";
-            const auto word = IdentifierAt(*document, position);
+            RequestSymbolContext request;
+            if (!ReadRequestSymbolContext(params, true, request)) return "[]";
+            const auto &document = *request.document;
+            const auto &sourceIndex = *request.sourceIndex;
+            const auto &word = request.word;
             if (word.text.empty()) return "[]";
-            const auto &sourceIndex = SourceIndex(*document);
-            const auto tokenIndex = IdentifierTokenAt(sourceIndex, word.start);
-            if (tokenIndex >= sourceIndex.tokens.size()) return "[]";
-            const auto identity = ResolveOccurrence(*document, sourceIndex, tokenIndex);
+            const auto identity = ResolveOccurrence(document, sourceIndex, request.tokenIndex);
             if (identity.identity.empty()) return "[]";
             bool includeDeclaration = true;
             if (params.has<jsonxx::Object>("context"))
                 includeDeclaration = BooleanField(params.get<jsonxx::Object>("context"), "includeDeclaration", true);
-            std::string result = "[";
-            bool first = true;
-            for (const auto &entry: documents_) {
-                for (const auto &range: IdentityReferences(entry.second, word.text, identity.identity)) {
+            analysis_json::JsonArrayBuilder result;
+            for (const auto &referenceDocument : ReferenceDocuments()) {
+                for (const auto &range: IdentityReferences(referenceDocument.View(), word.text, identity.identity)) {
                     if (range.declaration && !includeDeclaration) continue;
-                    if (!first) result += ',';
-                    first = false;
-                    result += "{\"uri\":" + JsonQuote(entry.second.uri) + ",\"range\":{\"start\":{\"line\":" +
-                            std::to_string(range.start.line) + ",\"character\":" + std::to_string(range.start.character)
-                            +
-                            "},\"end\":{\"line\":" + std::to_string(range.end.line) + ",\"character\":" +
-                            std::to_string(range.end.character) + "}}}";
+                    result.Raw(LocationJson(referenceDocument.uri, range.start, range.end));
                 }
             }
-            return result + ']';
+            return result.Finish();
+        }
+
+        std::string PrepareRename(const jsonxx::Object &params) const {
+            RequestSymbolContext request;
+            if (!ReadRequestSymbolContext(params, true, request)) return "null";
+            const auto &document = *request.document;
+            const auto &sourceIndex = *request.sourceIndex;
+            const auto &word = request.word;
+            if (word.text.empty()) return "null";
+            const auto query = QueryAt(document, sourceIndex, request.tokenIndex, word.start);
+            const auto identity = ResolveOccurrence(document, sourceIndex, request.tokenIndex, true, &query).identity;
+            if (!IsRenameableIdentity(query, identity)) return "null";
+            const auto start = PositionAt(sourceIndex, word.start);
+            const auto end = PositionAt(sourceIndex, word.end);
+            return analysis_json::JsonObjectBuilder()
+                .Raw("range", RangeJson(start, end))
+                .String("placeholder", word.text)
+                .Finish();
         }
 
         std::string Rename(const jsonxx::Object &params) const {
-            const Document *document = nullptr;
-            Position position;
-            if (!ReadDocumentPosition(params, document, position)) return "null";
+            RequestSymbolContext request;
+            if (!ReadRequestSymbolContext(params, true, request)) return "null";
+            const auto &document = *request.document;
+            const auto &sourceIndex = *request.sourceIndex;
+            const auto &word = request.word;
             const auto newName = StringField(params, "newName");
             const auto newNameTokens = Tokenize(*lexerEngine_.engine, newName);
             if (newNameTokens.size() != 1 || newNameTokens.front().tokenClass != asTC_IDENTIFIER ||
                 newNameTokens.front().start != 0 || newNameTokens.front().end != newName.size())
                 return "null";
-            const auto word = IdentifierAt(*document, position);
             if (word.text.empty()) return "null";
-            const auto &sourceIndex = SourceIndex(*document);
-            const auto tokenIndex = IdentifierTokenAt(sourceIndex, word.start);
-            if (tokenIndex >= sourceIndex.tokens.size()) return "null";
-            const auto identity = ResolveOccurrence(*document, sourceIndex, tokenIndex);
-            if (identity.identity.empty()) return "null";
+            const auto query = QueryAt(document, sourceIndex, request.tokenIndex, word.start);
+            const auto identity = ResolveOccurrence(document, sourceIndex, request.tokenIndex, true, &query);
+            if (!IsRenameableIdentity(query, identity.identity)) return "null";
             std::string changes = "{";
             bool firstUri = true;
-            for (const auto &entry: documents_) {
-                const auto references = IdentityReferences(entry.second, word.text, identity.identity);
+            for (const auto &referenceDocument : ReferenceDocuments()) {
+                const auto references = IdentityReferences(referenceDocument.View(), word.text, identity.identity);
                 if (references.empty()) continue;
                 if (!firstUri) changes += ',';
                 firstUri = false;
-                changes += JsonQuote(entry.second.uri) + ":[";
+                changes += JsonQuote(referenceDocument.uri) + ":[";
                 bool firstEdit = true;
                 for (const auto &range: references) {
-                    if (!firstEdit) changes += ',';
-                    firstEdit = false;
-                    changes += "{\"range\":{\"start\":{\"line\":" + std::to_string(range.start.line) +
-                            ",\"character\":" + std::to_string(range.start.character) + "},\"end\":{\"line\":" +
-                            std::to_string(range.end.line) + ",\"character\":" + std::to_string(
-                                range.end.character) +
-                            "}},\"newText\":" + JsonQuote(newName) + "}";
+                    AppendJsonArraySeparator(changes, firstEdit);
+                    changes += "{\"range\":" + RangeJson(range.start, range.end) +
+                               ",\"newText\":" + JsonQuote(newName) + "}";
                 }
                 changes += ']';
             }
@@ -2943,330 +3640,89 @@ namespace {
         }
 
         std::string DocumentHighlights(const jsonxx::Object &params) const {
-            const Document *document = nullptr;
-            Position position;
-            if (!ReadDocumentPosition(params, document, position)) return "[]";
-            const auto word = IdentifierAt(*document, position);
+            RequestSymbolContext request;
+            if (!ReadRequestSymbolContext(params, true, request)) return "[]";
+            const auto &document = *request.document;
+            const auto &sourceIndex = *request.sourceIndex;
+            const auto &word = request.word;
             if (word.text.empty()) return "[]";
-            const auto &sourceIndex = SourceIndex(*document);
-            const auto tokenIndex = IdentifierTokenAt(sourceIndex, word.start);
-            if (tokenIndex >= sourceIndex.tokens.size()) return "[]";
-            const auto identity = ResolveOccurrence(*document, sourceIndex, tokenIndex);
-            std::string result = "[";
-            bool first = true;
+            const auto identity = ResolveOccurrence(document, sourceIndex, request.tokenIndex);
+            analysis_json::JsonArrayBuilder result;
             if (identity.identity.empty()) {
-                for (const auto &range: WordReferences(*document, word.text)) {
-                    if (!first) result += ',';
-                    first = false;
-                    result += "{\"range\":{\"start\":{\"line\":" + std::to_string(range.first.line) +
-                            ",\"character\":" + std::to_string(range.first.character) + "},\"end\":{\"line\":" +
-                            std::to_string(range.second.line) + ",\"character\":" +
-                            std::to_string(range.second.character) + "}},\"kind\":1}";
+                for (const auto &range: WordReferences(document, word.text)) {
+                    result.Raw(analysis_json::JsonObjectBuilder()
+                        .Raw("range", RangeJson(range.first, range.second))
+                        .Number("kind", 1)
+                        .Finish());
                 }
             } else {
-                for (const auto &range: IdentityReferences(*document, word.text, identity.identity)) {
-                    if (!first) result += ',';
-                    first = false;
-                    result += "{\"range\":{\"start\":{\"line\":" + std::to_string(range.start.line) +
-                            ",\"character\":" + std::to_string(range.start.character) + "},\"end\":{\"line\":" +
-                            std::to_string(range.end.line) + ",\"character\":" + std::to_string(range.end.character) +
-                            "}},\"kind\":1}";
+                for (const auto &range: IdentityReferences(document, word.text, identity.identity)) {
+                    result.Raw(analysis_json::JsonObjectBuilder()
+                        .Raw("range", RangeJson(range.start, range.end))
+                        .Number("kind", 1)
+                        .Finish());
                 }
             }
-            return result + ']';
+            return result.Finish();
         }
 
-        std::string SignatureHelp(const jsonxx::Object &params) const {
-            const Document *document = nullptr;
+        std::string SignatureHelp(const jsonxx::Object& params) const {
+            const Document* document = nullptr;
             Position position;
             if (!ReadDocumentPosition(params, document, position)) return "null";
-            const auto &sourceIndex = SourceIndex(*document);
+            const auto& sourceIndex = SourceIndex(*document);
             const auto offset = OffsetAt(sourceIndex, position);
-            const auto &tokens = sourceIndex.tokens;
-            const auto cursor = std::lower_bound(tokens.begin(), tokens.end(), offset,
-                                                 [](const Token &token, const std::size_t byteOffset) {
-                                                     return token.start < byteOffset;
-                                                 });
-            const auto cursorIndex = static_cast<std::size_t>(cursor - tokens.begin());
-            const auto &matchingDelimiters = sourceIndex.matchingDelimiters;
-            std::vector<std::pair<std::size_t, std::size_t> > callCandidates;
-            std::size_t providerActiveArgument = 0;
-            const auto *providerCall = angelscript_lsp::source_structure::FindCallAt(
-                sourceIndex.structure, offset, &providerActiveArgument);
-            if (providerCall) {
-                const auto nameIndex = IdentifierTokenAt(sourceIndex, providerCall->nameStart);
-                if (nameIndex + 1 < tokens.size() && tokens[nameIndex + 1].text == "(")
-                    callCandidates.emplace_back(nameIndex + 1, cursorIndex);
-            }
-            if (callCandidates.empty()) {
-                std::vector<std::size_t> openParentheses;
-                std::vector<std::pair<std::size_t, std::size_t> > completedParentheses;
-                for (std::size_t index = 0; index < cursorIndex; ++index) {
-                    const auto matching = matchingDelimiters.size() == tokens.size()
-                                              ? matchingDelimiters[index]
-                                              : tokens.size();
-                    if (tokens[index].text == "(") {
-                        if (matching == tokens.size() || matching >= cursorIndex)
-                            openParentheses.push_back(index);
-                    } else if (tokens[index].text == ")") {
-                        if (matching < index && tokens[matching].text == "(")
-                            completedParentheses.emplace_back(matching, index);
-                        else if (matching == tokens.size() && !openParentheses.empty()) {
-                            completedParentheses.emplace_back(openParentheses.back(), index);
-                            openParentheses.pop_back();
-                        }
-                    }
-                }
-                for (auto open = openParentheses.rbegin(); open != openParentheses.rend(); ++open)
-                    callCandidates.emplace_back(*open, cursorIndex);
-                const auto cursorLine = PositionAt(sourceIndex, offset).line;
-                for (auto call = completedParentheses.rbegin(); call != completedParentheses.rend(); ++call) {
-                    if (PositionAt(sourceIndex, tokens[call->first].start).line != cursorLine) continue;
-                    const bool onlyStatementEnd = std::all_of(tokens.begin() + call->second + 1,
-                                                              tokens.begin() + cursorIndex, [](const Token &token) {
-                                                                  return token.text == ";" || token.text == "}";
-                                                              });
-                    if (onlyStatementEnd) callCandidates.push_back(*call);
-                }
-            }
-            const auto templateClose = [](const std::vector<Token> &sourceTokens, const std::size_t start,
-                                          const std::size_t end) {
-                int depth = 0;
-                for (auto index = start; index < end; ++index) {
-                    if (sourceTokens[index].text == "<") ++depth;
-                    else if (sourceTokens[index].text == ">") --depth;
-                    else if (sourceTokens[index].text == ">>") depth -= 2;
-                    if (depth <= 0 && index > start) return index;
-                }
-                return end;
+            const auto resolve = [&](const std::size_t tokenIndex, const std::size_t contextOffset) {
+                std::vector<const AnalysisSymbol*> matches;
+                for (const auto* symbol : QueryAt(*document, sourceIndex, tokenIndex, contextOffset).candidates)
+                    matches.push_back(symbol);
+                return matches;
             };
-            const auto isTemplateOpen = [&](const std::vector<Token> &sourceTokens, const std::size_t index,
-                                            const std::size_t end) {
-                if (index == 0 || sourceTokens[index].text != "<" ||
-                    (!IsIdentifier(sourceTokens[index - 1]) && sourceTokens[index - 1].text != ">" &&
-                     sourceTokens[index - 1].text != ">>"))
-                    return false;
-                const auto close = templateClose(sourceTokens, index, end);
-                if (close == end || close + 1 >= end) return close != end;
-                const auto &following = sourceTokens[close + 1];
-                return following.text == "(" || following.text == "@" || following.text == "&" ||
-                       following.text == "::" || following.text == "." || following.text == "[" || IsIdentifier(
-                           following);
-            };
-            const auto parameterLabels = [&](const std::string &detail) {
-                std::vector<std::string> labels;
-                const auto signatureTokens = Tokenize(*lexerEngine_.engine, detail);
-                const auto open = std::ranges::find(signatureTokens, std::string("("), &Token::text);
-                if (open == signatureTokens.end()) return labels;
-                const auto openIndex = static_cast<std::size_t>(open - signatureTokens.begin());
-                const auto arguments = SplitArguments(signatureTokens, openIndex, signatureTokens.size(),
-                                                      isTemplateOpen);
-                if (!arguments.closed) return labels;
-                for (const auto& [start, end] : arguments.ranges) {
-                    if (start >= end) continue;
-                    auto label = detail.substr(signatureTokens[start].start,
-                                               signatureTokens[end - 1].end - signatureTokens[start].start);
-                    while (!label.empty() && std::isspace(static_cast<unsigned char>(label.front()))) label.erase(
-                        label.begin());
-                    while (!label.empty() && std::isspace(static_cast<unsigned char>(label.back()))) label.pop_back();
-                    if (!label.empty()) labels.push_back(std::move(label));
-                }
-                return labels;
-            };
-
-            for (const auto &call: callCandidates) {
-                const auto open = call.first;
-                const auto argumentEnd = call.second;
-                if (open == 0 || !IsIdentifier(tokens[open - 1])) continue;
-                const auto calleeIndex = open - 1;
-                auto nameStart = calleeIndex;
-                while (nameStart >= 2 && tokens[nameStart - 1].text == "::" && IsIdentifier(tokens[nameStart - 2]))
-                    nameStart -= 2;
-                const auto simpleName = tokens[calleeIndex].text;
-                const auto query = QueryAt(*document, sourceIndex, calleeIndex, tokens[nameStart].start);
-                const auto& matches = query.candidates;
-                const auto unqualifiedDetail = [&](const std::string &detail) {
-                    const auto signatureTokens = Tokenize(*lexerEngine_.engine, detail);
-                    const auto open = std::ranges::find(signatureTokens, std::string("("), &Token::text);
-                    if (open == signatureTokens.end() || open == signatureTokens.begin()) return detail;
-                    const auto functionIndex = static_cast<std::size_t>(open - signatureTokens.begin()) - 1;
-                    auto ownerStart = functionIndex;
-                    while (ownerStart >= 2 && signatureTokens[ownerStart - 1].text == "::" &&
-                           IsIdentifier(signatureTokens[ownerStart - 2]))
-                        ownerStart -= 2;
-                    if (ownerStart == functionIndex) return detail;
-                    return detail.substr(0, signatureTokens[ownerStart].start) +
-                           detail.substr(signatureTokens[functionIndex].start);
-                };
-                std::vector<const Symbol *> callables;
-                std::set<std::string> seen;
-                for (const auto *match: matches) {
-                    if (match->kind != "function" && match->kind != "method") continue;
-                    const auto detail = match->detail.empty() ? match->name : match->detail;
-                    if (seen.insert(unqualifiedDetail(detail)).second) callables.push_back(match);
-                }
-                if (callables.empty()) continue;
-
-                std::size_t activeParameter = providerCall && providerCall->nameStart == tokens[calleeIndex].start
-                                                  ? providerActiveArgument
-                                                  : 0;
-                const bool hasProviderArgument = providerCall &&
-                                                 providerCall->nameStart == tokens[calleeIndex].start;
-                if (!hasProviderArgument)
-                    activeParameter += SplitArguments(tokens, open, argumentEnd, isTemplateOpen).separators;
-
-                std::string signatures = "[";
-                bool first = true;
-                for (const auto *callable: callables) {
-                    const auto detail = callable->detail.empty() ? callable->name : callable->detail;
-                    if (!first) signatures += ',';
-                    first = false;
-                    std::string parameters = "[";
-                    std::vector<std::string> labels;
-                    if (!callable->parameters.empty()) {
-                        labels.reserve(callable->parameters.size());
-                        for (const auto &parameter: callable->parameters) {
-                            std::string label = parameter.type;
-                            if ((parameter.flags & asTM_CONST) && label.rfind("const ", 0) != 0)
-                                label = "const " + label;
-                            switch (parameter.flags & (asTM_INREF | asTM_OUTREF)) {
-                                case asTM_INREF: label += " &in"; break;
-                                case asTM_OUTREF: label += " &out"; break;
-                                case asTM_INOUTREF: label += " &inout"; break;
-                                default: break;
-                            }
-                            if (!parameter.name.empty())
-                                label += (label.empty() ? "" : " ") + parameter.name;
-                            if (!parameter.defaultArgument.empty())
-                                label += " = " + parameter.defaultArgument;
-                            labels.push_back(std::move(label));
-                        }
-                    } else
-                        labels = parameterLabels(detail);
-                    for (std::size_t index = 0; index < labels.size(); ++index) {
-                        if (index) parameters += ',';
-                        parameters += "{\"label\":" + JsonQuote(labels[index]) + "}";
-                    }
-                    parameters += ']';
-                    signatures += "{\"label\":" + JsonQuote(detail) + ",\"documentation\":" +
-                            JsonQuote(detail) + ",\"parameters\":" + parameters + "}";
-                }
-                return "{\"signatures\":" + signatures + "],\"activeSignature\":0,\"activeParameter\":" +
-                       std::to_string(activeParameter) + "}";
-            }
-            return "null";
+            return angelscript_lsp::features::signature_help::Compute(sourceIndex, offset,
+                                                                         *lexerEngine_.engine, resolve);
         }
 
-        std::string DocumentSymbols(const jsonxx::Object &params) const {
-            if (!params.has<jsonxx::Object>("textDocument")) return "[]";
-            const auto uri = StringField(params.get<jsonxx::Object>("textDocument"), "uri");
-            const auto document = documents_.find(uri);
-            if (document == documents_.end()) return "[]";
-            const auto &sourceIndex = SourceIndex(document->second);
-            const auto outline = BuildDocumentOutline(document->second, sourceIndex, symbols_);
-            std::string result = "[";
-            bool first = true;
-            if (hierarchicalDocumentSymbols_) {
-                for (const auto &node: outline) {
-                    if (!first) result += ',';
-                    first = false;
-                    result += DocumentSymbolJson(node, sourceIndex);
-                }
-            } else AppendFlatSymbols(outline, sourceIndex, uri, {}, result, first);
-            return result + ']';
+        std::string DocumentSymbols(const jsonxx::Object& params) const {
+            const auto *document = FindDocument(params);
+            if (!document) return "[]";
+            std::vector<const AnalysisSymbol*> symbols;
+            symbols.reserve(symbols_.size());
+            for (const auto& symbol : symbols_) symbols.push_back(&symbol);
+            return angelscript_lsp::features::text_document::DocumentSymbols(
+                SourceIndex(*document), document->path, document->uri, symbols, hierarchicalDocumentSymbols_);
         }
 
         std::string FoldingRanges(const jsonxx::Object &params) const {
-            if (!params.has<jsonxx::Object>("textDocument")) return "[]";
-            const auto uri = StringField(params.get<jsonxx::Object>("textDocument"), "uri");
-            const auto found = documents_.find(uri);
-            if (found == documents_.end()) return "[]";
-            const auto& sourceIndex = SourceIndex(found->second);
-            std::string result = "[";
-            bool first = true;
-            for (const auto& range : angelscript_lsp::source_structure::FoldableRanges(sourceIndex.structure)) {
-                const auto start = PositionAt(sourceIndex, range.start);
-                const auto end = PositionAt(sourceIndex, range.end);
-                auto endLine = end.line;
-                if (end.character == 0 && endLine > start.line) --endLine;
-                if (endLine <= start.line) continue;
-                if (!first) result += ',';
-                first = false;
-                result += "{\"startLine\":" + std::to_string(start.line) + ",\"endLine\":" +
-                          std::to_string(endLine) + ",\"kind\":\"region\"}";
-            }
-            return result + ']';
+            const auto *found = FindDocument(params);
+            if (!found) return "[]";
+            return angelscript_lsp::features::text_document::FoldingRanges(SourceIndex(*found));
         }
 
         std::string SelectionRanges(const jsonxx::Object &params) const {
-            if (!params.has<jsonxx::Object>("textDocument") || !params.has<jsonxx::Array>("positions")) return "[]";
-            const auto uri = StringField(params.get<jsonxx::Object>("textDocument"), "uri");
-            const auto found = documents_.find(uri);
-            if (found == documents_.end()) return "[]";
-            const auto& sourceIndex = SourceIndex(found->second);
-            const auto& positions = params.get<jsonxx::Array>("positions");
-            std::string result = "[";
-            for (std::size_t index = 0; index < positions.size(); ++index) {
-                if (index) result += ',';
-                const auto position = ReadPosition(positions.get<jsonxx::Object>(static_cast<unsigned int>(index)));
-                const auto offset = OffsetAt(sourceIndex, position);
-                const auto ranges = angelscript_lsp::source_structure::SelectionRangesAt(sourceIndex.structure, offset);
-                std::vector<angelscript_lsp::source_structure::ByteRange> chain;
-                for (const auto& range : ranges) {
-                    if (chain.empty() || (range.start <= chain.back().start && range.end >= chain.back().end))
-                        chain.push_back(range);
-                }
-                if (chain.empty()) chain.push_back({offset, offset});
-
-                std::string parent = "null";
-                for (auto range = chain.rbegin(); range != chain.rend(); ++range) {
-                    const auto start = PositionAt(sourceIndex, range->start);
-                    const auto end = PositionAt(sourceIndex, range->end);
-                    parent = "{\"range\":{\"start\":{\"line\":" + std::to_string(start.line) +
-                             ",\"character\":" + std::to_string(start.character) + "},\"end\":{\"line\":" +
-                             std::to_string(end.line) + ",\"character\":" + std::to_string(end.character) +
-                             "}},\"parent\":" + parent + "}";
-                }
-                result += parent;
-            }
-            return result + ']';
+            const auto *found = FindDocument(params);
+            if (!found) return "[]";
+            return angelscript_lsp::features::text_document::SelectionRanges(SourceIndex(*found), params);
         }
 
         std::string WorkspaceSymbols(const jsonxx::Object &params) const {
             const auto query = Lower(StringField(params, "query"));
-            std::string result = "[";
-            bool first = true;
-            std::set<std::string> seen;
+            analysis_json::JsonArrayBuilder result;
+            std::set<std::tuple<std::string, std::string, int>> seen;
             for (const auto *symbolPointer: SymbolCandidates(query, true)) {
                 const auto &symbol = *symbolPointer;
                 if (symbol.path.empty() || symbol.row <= 0)
                     continue;
-                const auto key = symbol.name + "\n" + symbol.path + "\n" + std::to_string(symbol.row);
+                const auto key = std::tuple{symbol.name, symbol.pathKey, symbol.row};
                 if (!seen.insert(key).second) continue;
-                if (!first) result += ',';
-                first = false;
-                const int line = symbol.row - 1;
-                const auto sourceIndex = SourceIndexForPath(symbol.path);
-                int character = 0;
-                if (sourceIndex) {
-                    const auto lineStart = angelscript_lsp::source_index::LineStart(
-                        *sourceIndex, static_cast<std::size_t>(line));
-                    const auto lineEnd = angelscript_lsp::source_index::LineEnd(*sourceIndex, lineStart);
-                    const auto byteColumn = static_cast<std::size_t>(std::max(0, symbol.column - 1));
-                    const auto offset = lineStart + std::min(byteColumn, lineEnd - lineStart);
-                    character = static_cast<int>(PositionAt(*sourceIndex, offset).character);
-                }
-                result += "{\"name\":" + JsonQuote(symbol.name) + ",\"kind\":" + std::to_string(
-                            LspSymbolKind(symbol.kind)) +
-                        ",\"containerName\":" + JsonQuote(symbol.owner) + ",\"location\":{\"uri\":" + JsonQuote(
-                            UriForPath(symbol.path)) +
-                        ",\"range\":{\"start\":{\"line\":" + std::to_string(line) + ",\"character\":" + std::to_string(
-                            character) +
-                        "},\"end\":{\"line\":" + std::to_string(line) + ",\"character\":" +
-                        std::to_string(character + static_cast<int>(Utf16Length(symbol.name, 0, symbol.name.size()))) +
-                        "}}}}";
+                const auto [start, end] = CompilerLocationRange(symbol);
+                result.Raw(analysis_json::JsonObjectBuilder()
+                    .String("name", symbol.name)
+                    .Number("kind", LspSymbolKind(symbol.kind))
+                    .String("containerName", symbol.owner)
+                    .Raw("location", LocationJson(UriForPath(symbol.path), start, end))
+                    .Finish());
             }
-            return result + ']';
+            return result.Finish();
         }
     };
 }

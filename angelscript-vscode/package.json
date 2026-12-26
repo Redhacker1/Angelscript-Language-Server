@@ -91,6 +91,88 @@
     "configuration": {
       "title": "CopperCube AngelScript",
       "properties": {
+        "angelscript.apiDirectories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "order": 1,
+          "markdownDescription": "Native API declaration files or folders, relative to the workspace when possible. Use [Manage Native API Directories](command:coppercubeAngelScript.configureApiDirectories) to add or remove paths with file and folder pickers.",
+          "description": "Workspace-relative files or folders containing exported native API declarations (.predefined, .asapi, .as, or .asc)."
+        },
+        "angelscript.modules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Unique AngelScript module name."
+              },
+              "path": {
+                "type": "string",
+                "description": "Workspace-relative script folder for this module."
+              },
+              "paths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Multiple source folders combined into this module."
+              },
+              "dependsOn": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Module names that must be compiled first."
+              }
+            },
+            "anyOf": [
+              {
+                "required": [
+                  "path"
+                ]
+              },
+              {
+                "required": [
+                  "paths"
+                ]
+              }
+            ]
+          },
+          "default": [],
+          "order": 2,
+          "markdownDescription": "Ordered AngelScript module graph. Each module compiles its selected folders together. Use [Manage AngelScript Modules](command:coppercubeAngelScript.configureModules) to add, edit, remove, or reset modules without editing JSON.",
+          "description": "Optional ordered module graph; each module combines its listed folders. Empty uses a workspace manifest or analyzes supported AngelScript files below the workspace as one module."
+        },
+        "angelscript.analyzeOnChange": {
+          "type": "boolean",
+          "default": true,
+          "order": 3,
+          "markdownDescription": "Re-analyze after every edit. Disable for large workspaces and analyze on save instead.",
+          "description": "Re-analyze after every edit. Disable for large workspaces and analyze on save instead."
+        },
+        "angelscript.enableDiagnostics": {
+          "type": "boolean",
+          "default": true,
+          "order": 4,
+          "markdownDescription": "Publish AngelScript compiler diagnostics. Symbols and completion remain available when disabled.",
+          "description": "Publish AngelScript compiler diagnostics. Symbols and completion remain available when disabled."
+        },
+        "angelscript.maxCompletionItems": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000,
+          "default": 500,
+          "order": 5,
+          "markdownDescription": "Maximum completion items returned by the language server (1–2000).",
+          "description": "Maximum completion items returned by the language server."
+        },
         "coppercubeAngelScript.apiDirectories": {
           "type": "array",
           "items": {

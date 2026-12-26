@@ -7,7 +7,24 @@ let client;
 let outputChannel;
 
 async function activate(context) {
-  const configuration = () => vscode.workspace.getConfiguration('coppercubeAngelScript');
+  const configuration = section => vscode.workspace.getConfiguration(section);
+  const setting = (name, fallback) => {
+    const neutral = configuration('angelscript');
+    const legacy = configuration('coppercubeAngelScript');
+    const neutralValues = neutral.inspect(name);
+    const legacyValues = legacy.inspect(name);
+    for (const scope of ['workspaceValue', 'globalValue']) {
+      if (neutralValues?.[scope] !== undefined) return neutralValues[scope];
+      if (legacyValues?.[scope] !== undefined) return legacyValues[scope];
+    }
+    return neutral.get(name, fallback);
+  };
+  const workspaceTarget = name => {
+    const neutral = configuration('angelscript');
+    const legacy = configuration('coppercubeAngelScript');
+    return neutral.inspect(name)?.workspaceValue === undefined && legacy.inspect(name)?.workspaceValue !== undefined
+      ? legacy : neutral;
+  };
   const workspaceRoot = () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   const workspaceRelative = filePath => {
     const root = workspaceRoot();
@@ -17,8 +34,8 @@ async function activate(context) {
     return outsideWorkspace ? filePath : (relative || '.').replaceAll(path.sep, '/');
   };
   const configureApiDirectories = async () => {
-    const target = configuration();
-    const draft = [...target.get('apiDirectories', [])];
+    const target = workspaceTarget('apiDirectories');
+    const draft = [...setting('apiDirectories', [])];
     while (true) {
       const choice = await vscode.window.showQuickPick([
         { label: 'Add API files or folders', value: 'add' },
@@ -135,8 +152,8 @@ async function activate(context) {
     return result;
   };
   const configureModules = async () => {
-    const target = configuration();
-    const draft = target.get('modules', []).map(module => ({
+    const target = workspaceTarget('modules');
+    const draft = setting('modules', []).map(module => ({
       ...module,
       ...(Array.isArray(module.paths) ? { paths: [...module.paths] } : {}),
       ...(Array.isArray(module.dependsOn) ? { dependsOn: [...module.dependsOn] } : {})
@@ -239,15 +256,15 @@ async function activate(context) {
   }
   const embeddedApi = path.join(context.extensionPath, 'api', 'as.predefined');
   const currentSettings = () => {
-    const settings = vscode.workspace.getConfiguration('coppercubeAngelScript');
+    const apiDirectories = setting('apiDirectories', []);
     return {
-      apiDirectories: settings.get('apiDirectories', []),
-      defaultApiDirectories: settings.get('apiDirectories', []).length ? [] :
+      apiDirectories,
+      defaultApiDirectories: apiDirectories.length ? [] :
         (packagedDefaults.length ? packagedDefaults : (fs.existsSync(embeddedApi) ? [embeddedApi] : [])),
-      modules: settings.get('modules', []),
-      analyzeOnChange: settings.get('analyzeOnChange', true),
-      enableDiagnostics: settings.get('enableDiagnostics', true),
-      maxCompletionItems: settings.get('maxCompletionItems', 500)
+      modules: setting('modules', []),
+      analyzeOnChange: setting('analyzeOnChange', true),
+      enableDiagnostics: setting('enableDiagnostics', true),
+      maxCompletionItems: setting('maxCompletionItems', 500)
     };
   };
   const initialSettings = currentSettings();
@@ -335,7 +352,7 @@ async function activate(context) {
     });
   }
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
-    if (event.affectsConfiguration('coppercubeAngelScript')) {
+    if (event.affectsConfiguration('coppercubeAngelScript') || event.affectsConfiguration('angelscript')) {
       const settings = currentSettings();
       refreshApiWatchers(settings);
       client.sendNotification('workspace/didChangeConfiguration', {

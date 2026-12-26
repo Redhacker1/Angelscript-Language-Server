@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 class asIScriptEngine;
@@ -52,6 +53,9 @@ namespace angelscript_lsp::source_structure {
         std::vector<Node> children;
     };
 
+    Node MakeNamedVariable(std::string_view name, ByteRange nameRange, std::string_view type);
+    void SetLocalOwnership(Node& variable, ByteRange scope, std::string_view ownerFunction);
+
     struct Document {
         bool parsed = false;
         bool tolerant = false;
@@ -84,6 +88,7 @@ namespace angelscript_lsp::source_structure {
     Document ParseTokens(const std::string& source, const std::vector<script_tokenizer::Token>& tokens,
                          const std::vector<std::size_t>& matchingDelimiters);
     const Node* FindFunction(const Document& document, std::size_t nameStart, const std::string& name);
+    bool IsParameter(const Document& document, const Node& variable);
     const Node* FunctionAt(const Document& document, std::size_t offset);
     const Node* FindCallAt(const Document& document, std::size_t offset, std::size_t* activeArgument = nullptr);
     std::vector<const Node*> NodesOfKind(const Document& document, NodeKind kind);
